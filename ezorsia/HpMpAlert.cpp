@@ -1,6 +1,7 @@
 #include "stdafx.h"
 #include "HpMpAlert.h"
 #include <cstddef>
+#include <cstring>
 namespace {
 constexpr DWORD kSaveGlobalAddr = 0x0049C8E7;
 constexpr DWORD kUIStatusBarPtr = 0x00BEBF9C;
@@ -12,6 +13,47 @@ constexpr WORD kOpcodeSetHpMpAlert = 0x1000;
 constexpr WORD kOpcodeStorageSlotLimit = 0x1001;
 constexpr unsigned char kMaxStorageSlots = 124;
 static unsigned char s_storageSlotLimit = 0;
+
+#ifdef _M_IX86
+constexpr DWORD kStoragePriceInstruction = 0x0046C59B;
+
+static int __cdecl GetStorageExpansionPrice(int currentSlots) {
+    constexpr int slotsPerPurchase = 4;
+    constexpr int basePriceSlotLimit = 48;
+    const int extraSlots = currentSlots + slotsPerPurchase - basePriceSlotLimit;
+    const int extraSteps = extraSlots > 0 ? (extraSlots + slotsPerPurchase - 1) / slotsPerPurchase : 0;
+    return 4000 + extraSteps * 1000;
+}
+
+// ESI is CCashShop*, and EAX already holds the first balance. The original
+// balance checks and confirmation message both use the price in EDI.
+static __declspec(naked) void StorageExpansionPriceHook() {
+    __asm {
+        push eax
+        push ecx
+        push edx
+        push dword ptr [esi + 48Ch] // CCashShop::m_nTrunkCount
+        call GetStorageExpansionPrice
+        add esp, 4
+        mov edi, eax
+        pop edx
+        pop ecx
+        pop eax
+        ret
+    }
+}
+
+static void PatchStorageExpansionPrice(bool enable) {
+    unsigned char instruction[] = {0xBF, 0xA0, 0x0F, 0x00, 0x00}; // mov edi, 4000
+    if (enable) {
+        instruction[0] = 0xE8; // call rel32, exactly the size of the original instruction
+        const DWORD displacement = reinterpret_cast<DWORD>(&StorageExpansionPriceHook)
+            - (kStoragePriceInstruction + sizeof(instruction));
+        std::memcpy(instruction + 1, &displacement, sizeof(displacement));
+    }
+    Memory::WriteByteArray(kStoragePriceInstruction, instruction, sizeof(instruction));
+}
+#endif
 
 static void ApplyStorageSlotLimit(unsigned char limit) {
     if (limit < 4 || limit > kMaxStorageSlots || limit == s_storageSlotLimit) {
@@ -163,6 +205,9 @@ void HookHpMpAlertRecv(bool enable) {
     // Validate successful responses against the supported ceiling, not a lowered
     // purchase limit. The original new-count > old-count check stays intact.
     Memory::WriteByte(0x0047AB5D, enable ? kMaxStorageSlots : 48);
+#ifdef _M_IX86
+    PatchStorageExpansionPrice(enable);
+#endif
     FlushInstructionCache(GetCurrentProcess(), nullptr, 0);
     Memory::SetHook(enable, reinterpret_cast<void**>(&s_ProcessPacket), ProcessPacket_Hook);
 }

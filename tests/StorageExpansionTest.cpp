@@ -19,11 +19,36 @@ void AssertLimit(unsigned char limit) {
         assert(patches.at(address) == limit);
     }
 }
+
+int PriceFromHook(int currentSlots) {
+    constexpr size_t trunkCountIndex = 0x48C / sizeof(int);
+    int shop[trunkCountIndex + 1]{};
+    shop[trunkCountIndex] = currentSlots;
+    int price;
+    int balance;
+    __asm {
+        push edi // The game's call site expects EDI to change; the test caller does not.
+        lea esi, shop
+        mov eax, 7777
+        call StorageExpansionPriceHook
+        mov price, edi
+        mov balance, eax
+        pop edi
+    }
+    assert(balance == 7777);
+    return price;
+}
 }
 
 void Memory::WriteByte(DWORD address, unsigned char value) {
     patches[address] = value;
     ++writeCount;
+}
+
+void Memory::WriteByteArray(DWORD address, unsigned char* values, int count) {
+    for (int i = 0; i < count; ++i) {
+        WriteByte(address + i, values[i]);
+    }
 }
 
 void Memory::WriteInt(DWORD, unsigned int) {
@@ -35,9 +60,22 @@ bool Memory::SetHook(bool, void**, void*) {
 }
 
 int main() {
+    assert(PriceFromHook(4) == 4000);
+    assert(PriceFromHook(44) == 4000);
+    assert(PriceFromHook(45) == 5000);
+    assert(PriceFromHook(48) == 5000);
+    assert(PriceFromHook(52) == 6000);
+    assert(PriceFromHook(120) == 23000);
+
     HookHpMpAlertRecv(true);
     AssertLimit(48);
     assert(patches.at(0x0047AB5D) == 124);
+    assert(patches.at(0x0046C59B) == 0xE8);
+    DWORD callDisplacement = 0;
+    for (unsigned int i = 0; i < sizeof(callDisplacement); ++i) {
+        callDisplacement |= static_cast<DWORD>(patches.at(0x0046C59C + i)) << (i * 8);
+    }
+    assert(0x0046C5A0 + callDisplacement == reinterpret_cast<DWORD>(&StorageExpansionPriceHook));
     s_ProcessPacket = NativeProcessPacket;
 
     unsigned char data[] = {0, 0, 0, 0, 0x01, 0x10, 124};
@@ -88,5 +126,10 @@ int main() {
     HookHpMpAlertRecv(false);
     AssertLimit(48);
     assert(patches.at(0x0047AB5D) == 48);
+    const unsigned char originalInstruction[] = {0xBF, 0xA0, 0x0F, 0x00, 0x00};
+    for (DWORD i = 0; i < sizeof(originalInstruction); ++i) {
+        assert(patches.at(0x0046C59B + i) == originalInstruction[i]);
+    }
     std::cout << "Storage expansion client checks passed\n";
+    return 0;
 }
