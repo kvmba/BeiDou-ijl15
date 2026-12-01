@@ -11,6 +11,10 @@
 #include "SelectCharMacFix.h"
 #pragma comment(lib, "ws2_32.lib")
 
+#if defined(_DEBUG) && defined(_M_IX86)
+#include "CrashLog.h"
+#endif
+
 // config.ini can use IP or hostname (ServerIP_Address=...).
 // The patch expects an IPv4 dotted string; resolve hostnames to IPv4.
 // On failure, fall back to the original value.
@@ -148,8 +152,21 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD  ul_reason_for_call, LPVOID lpReser
 		ijl15::CreateHook(); //NMCO::CreateHook();
 
 		std::cout << "NMCO hook initialized" << std::endl;
+#if defined(_DEBUG) && defined(_M_IX86)
+		CrashLog::Install();
+#endif
 		break;
 	}
+#if defined(_DEBUG) && defined(_M_IX86)
+	case DLL_THREAD_ATTACH:
+		CrashLog::ReserveThreadStack();
+		break;
+	case DLL_PROCESS_DETACH:
+		if (!lpReserved) {
+			CrashLog::Uninstall();
+		}
+		break;
+#endif
 	// 注意：不要在 DLL_PROCESS_DETACH 里调用 ExitProcess。
 	// DllMain 在加载器锁(Loader Lock)内执行，此时调用 ExitProcess 会触发
 	// 完整的进程拆除流程，属于未定义行为，会导致退出时闪屏/卡死。
