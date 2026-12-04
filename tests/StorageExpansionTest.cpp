@@ -38,6 +38,46 @@ int PriceFromHook(int currentSlots) {
     assert(balance == 7777);
     return price;
 }
+
+int PriceFromTooltipHook(int currentSlots) {
+    int price;
+    int format;
+    int slots;
+    DWORD stackBefore;
+    DWORD stackAfter;
+    __asm {
+        push edi
+        mov stackBefore, esp
+        mov edi, currentSlots
+        mov eax, 7777
+        call StorageExpansionTooltipPriceHook
+        pop price
+        mov stackAfter, esp
+        mov format, eax
+        mov slots, edi
+        pop edi
+    }
+    assert(stackBefore == stackAfter);
+    assert(format == 7777);
+    assert(slots == currentSlots);
+    return price;
+}
+
+void AssertPriceHookInstalled(DWORD address, void (__cdecl* hook)()) {
+    assert(patches.at(address) == 0xE8);
+    DWORD displacement = 0;
+    for (DWORD i = 0; i < sizeof(displacement); ++i) {
+        displacement |= static_cast<DWORD>(patches.at(address + 1 + i)) << (i * 8);
+    }
+    assert(address + 5 + displacement == reinterpret_cast<DWORD>(hook));
+}
+
+void AssertPriceInstructionRestored(DWORD address, unsigned char opcode) {
+    const unsigned char originalInstruction[] = {opcode, 0xA0, 0x0F, 0x00, 0x00};
+    for (DWORD i = 0; i < sizeof(originalInstruction); ++i) {
+        assert(patches.at(address + i) == originalInstruction[i]);
+    }
+}
 }
 
 void Memory::WriteByte(DWORD address, unsigned char value) {
@@ -60,22 +100,17 @@ bool Memory::SetHook(bool, void**, void*) {
 }
 
 int main() {
-    assert(PriceFromHook(4) == 4000);
-    assert(PriceFromHook(44) == 4000);
-    assert(PriceFromHook(45) == 5000);
-    assert(PriceFromHook(48) == 5000);
-    assert(PriceFromHook(52) == 6000);
-    assert(PriceFromHook(120) == 23000);
+    const int priceCases[][2] = {{4, 4000}, {44, 4000}, {45, 5000}, {48, 5000}, {52, 6000}, {120, 23000}};
+    for (const auto& [slots, expectedPrice] : priceCases) {
+        assert(PriceFromHook(slots) == expectedPrice);
+        assert(PriceFromTooltipHook(slots) == expectedPrice);
+    }
 
     HookHpMpAlertRecv(true);
     AssertLimit(48);
     assert(patches.at(0x0047AB5D) == 124);
-    assert(patches.at(0x0046C59B) == 0xE8);
-    DWORD callDisplacement = 0;
-    for (unsigned int i = 0; i < sizeof(callDisplacement); ++i) {
-        callDisplacement |= static_cast<DWORD>(patches.at(0x0046C59C + i)) << (i * 8);
-    }
-    assert(0x0046C5A0 + callDisplacement == reinterpret_cast<DWORD>(&StorageExpansionPriceHook));
+    AssertPriceHookInstalled(0x0046C59B, &StorageExpansionPriceHook);
+    AssertPriceHookInstalled(0x004B143F, &StorageExpansionTooltipPriceHook);
     s_ProcessPacket = NativeProcessPacket;
 
     unsigned char data[] = {0, 0, 0, 0, 0x01, 0x10, 124};
@@ -126,10 +161,8 @@ int main() {
     HookHpMpAlertRecv(false);
     AssertLimit(48);
     assert(patches.at(0x0047AB5D) == 48);
-    const unsigned char originalInstruction[] = {0xBF, 0xA0, 0x0F, 0x00, 0x00};
-    for (DWORD i = 0; i < sizeof(originalInstruction); ++i) {
-        assert(patches.at(0x0046C59B + i) == originalInstruction[i]);
-    }
+    AssertPriceInstructionRestored(0x0046C59B, 0xBF);
+    AssertPriceInstructionRestored(0x004B143F, 0x68);
     std::cout << "Storage expansion client checks passed\n";
     return 0;
 }

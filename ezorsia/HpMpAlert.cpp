@@ -15,7 +15,8 @@ constexpr unsigned char kMaxStorageSlots = 124;
 static unsigned char s_storageSlotLimit = 0;
 
 #ifdef _M_IX86
-constexpr DWORD kStoragePriceInstruction = 0x0046C59B;
+constexpr DWORD kStoragePriceInstruction = 0x0046C59B;        // mov edi, 4000
+constexpr DWORD kStorageTooltipPriceInstruction = 0x004B143F; // push 4000
 
 static int __cdecl GetStorageExpansionPrice(int currentSlots) {
     constexpr int slotsPerPurchase = 4;
@@ -43,15 +44,36 @@ static __declspec(naked) void StorageExpansionPriceHook() {
     }
 }
 
-static void PatchStorageExpansionPrice(bool enable) {
-    unsigned char instruction[] = {0xBF, 0xA0, 0x0F, 0x00, 0x00}; // mov edi, 4000
+// OnChildNotify has the current slot count in EDI and the format string in EAX.
+// Return with the price on the stack, just as the replaced push did.
+static __declspec(naked) void StorageExpansionTooltipPriceHook() {
+    __asm {
+        push dword ptr [esp] // Copy the return address before reusing its slot.
+        push eax
+        push ecx
+        push edx
+        pushfd
+        push edi
+        call GetStorageExpansionPrice
+        add esp, 4
+        popfd
+        mov [esp + 16], eax // Original return slot becomes the price argument.
+        pop edx
+        pop ecx
+        pop eax
+        ret
+    }
+}
+
+static void PatchStoragePriceInstruction(DWORD address, unsigned char originalOpcode,
+                                         void (__cdecl* hook)(), bool enable) {
+    unsigned char instruction[] = {originalOpcode, 0xA0, 0x0F, 0x00, 0x00};
     if (enable) {
         instruction[0] = 0xE8; // call rel32, exactly the size of the original instruction
-        const DWORD displacement = reinterpret_cast<DWORD>(&StorageExpansionPriceHook)
-            - (kStoragePriceInstruction + sizeof(instruction));
+        const DWORD displacement = reinterpret_cast<DWORD>(hook) - (address + sizeof(instruction));
         std::memcpy(instruction + 1, &displacement, sizeof(displacement));
     }
-    Memory::WriteByteArray(kStoragePriceInstruction, instruction, sizeof(instruction));
+    Memory::WriteByteArray(address, instruction, sizeof(instruction));
 }
 #endif
 
@@ -206,7 +228,8 @@ void HookHpMpAlertRecv(bool enable) {
     // purchase limit. The original new-count > old-count check stays intact.
     Memory::WriteByte(0x0047AB5D, enable ? kMaxStorageSlots : 48);
 #ifdef _M_IX86
-    PatchStorageExpansionPrice(enable);
+    PatchStoragePriceInstruction(kStoragePriceInstruction, 0xBF, &StorageExpansionPriceHook, enable);
+    PatchStoragePriceInstruction(kStorageTooltipPriceInstruction, 0x68, &StorageExpansionTooltipPriceHook, enable);
 #endif
     FlushInstructionCache(GetCurrentProcess(), nullptr, 0);
     Memory::SetHook(enable, reinterpret_cast<void**>(&s_ProcessPacket), ProcessPacket_Hook);
