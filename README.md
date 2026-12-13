@@ -16,6 +16,19 @@
 
 先把客户端原本的ijl15.dll重命名成2ijl15.dll，然后把生成的ijl15.dll拷贝到客户端目录下，然后把项目根目录下的config.ini同样复制到客户端目录下，具体配置都在config.ini中
 
+### GMS083 IMG 补丁
+
+在客户端 EXE 旁新建 `Patch` 目录，按 `Data` 下的相对路径放入要替换的完整 IMG，重启客户端生效。例如：
+
+```text
+客户端/
+├─ MapleStory.exe
+├─ Data/UI/UIWindow.img
+└─ Patch/UI/UIWindow.img
+```
+
+客户端优先读取 `Patch` 中的同名 IMG，找不到时读取 `Data` 中的原文件。补丁按整份 IMG 替换，目录枚举沿用 `Data`。移走补丁并重启即可恢复。无需封装 WZ 或修改配置。
+
 ## 推荐服务端
 
 北斗 https://github.com/SleepNap/BeiDou

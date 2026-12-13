@@ -1,4 +1,5 @@
 #pragma once
+#include "ImgPatch.h"
 #include "MapleClientCollectionTypes/ZXString.h"
 typedef void(__fastcall* _CWndCreateWnd_t)(void* pThis, void* edx, int nLeft, int nTop, int nWidth, int nHeight, int z, int bScreenCoord, void* esi, int bSetFocus);
 static auto _CWndCreateWnd = reinterpret_cast<_CWndCreateWnd_t>(0x009DE4D2); //thanks you teto for helping me on this learning journey
@@ -41,8 +42,10 @@ static _PcCreateObject_IWzResMan_t _PcCreateObject_IWzResMan_Hook = [](const wch
 typedef void(__cdecl* _PcCreateObject_IWzNameSpace_t)(const wchar_t* sUOL, void* pObj, void* pUnkOuter);
 static auto _PcCreateObject_IWzNameSpace = reinterpret_cast<_PcCreateObject_IWzNameSpace_t>(0x009FAFBA);
 static _PcCreateObject_IWzNameSpace_t _PcCreateObject_IWzNameSpace_Hook = [](const wchar_t* sUOL, void* pObj, void* pUnkOuters) {
-//-> void {_PcCreateObject_IWzNameSpace(sUOL, pObj, pUnkOuter);
 	_PcCreateObject_IWzNameSpace(sUOL, pObj, pUnkOuter);
+	if (pObj == g_root && FAILED(MountImgPatch(*g_root))) {
+		OutputDebugStringA("[ijl15] Failed to mount the Patch directory.\n");
+	}
 };
 
 typedef void(__cdecl* _PcCreateObject_IWzFileSystem_t)(const wchar_t* sUOL, void* pObj, void* pUnkOuter);

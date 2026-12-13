@@ -207,6 +207,7 @@
     <ClInclude Include="NMCO.h" />
     <ClInclude Include="SelectCharMacFix.h" />
     <ClInclude Include="SwindleNotice.h" />
+    <ClInclude Include="ImgPatch.h" />
     <ClInclude Include="AutoTypes.h" />
     <ClInclude Include="resource.h" />
     <ClInclude Include="stdafx.h" />
@@ -227,6 +228,7 @@
     <ClCompile Include="NMCO.cpp" />
     <ClCompile Include="SelectCharMacFix.cpp" />
     <ClCompile Include="SwindleNotice.cpp" />
+    <ClCompile Include="ImgPatch.cpp" />
     <ClCompile Include="stdafx.cpp">
       <PrecompiledHeader Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">Create</PrecompiledHeader>
       <PrecompiledHeader Condition="'$(Configuration)|$(Platform)'=='Debug|x64'">Create</PrecompiledHeader>
