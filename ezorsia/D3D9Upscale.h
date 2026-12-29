@@ -13,6 +13,8 @@
 
 #include <d3d9.h>
 #include <cstring>
+#include <utility>
+#include <wrl/client.h>
 
 
 // ---- embedded ps_2_0 sharp-bilinear shader (compiled with fxc) ----
@@ -115,7 +117,7 @@ static auto origSaveFullScreenToJpg = reinterpret_cast<void(__cdecl*)(HWND)>(0x0
 static unsigned g_pendingScreenshots = 0;
 
 static void __cdecl RequestScreenshot(HWND window) {
-    if (!g_swap || window != g_d3d9Window)
+    if (!g_gameDev || window != g_d3d9Window)
         return origSaveFullScreenToJpg(window);
     ++g_pendingScreenshots;
 }
@@ -284,6 +286,47 @@ static HRESULT RenderQuad(IDirect3DDevice9* dev, IDirect3DTexture9* tex, UINT te
     return dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, verts, sizeof(V));
 }
 
+static Microsoft::WRL::ComPtr<IDirect3DSurface9> RenderWindowFrame(IDirect3DSurface9* gameRt) {
+    RECT rc = {0,0,0,0};
+    if (g_d3d9Window) GetClientRect(g_d3d9Window, &rc);
+    if (!EnsureSwapChain((UINT)rc.right, (UINT)rc.bottom))
+        return {};
+
+    D3DSURFACE_DESC dsc;
+    if (FAILED(gameRt->GetDesc(&dsc)) || !dsc.Width || !dsc.Height) return {};
+
+    // (re)create the frame-copy textures when the game's render size changes.
+    // RENDER_TARGET usage so they can be refreshed on the GPU via StretchRect
+    // (a plain POOL_DEFAULT texture cannot be written without CPU locks,
+    // and its LockRect always fails in D3D9).
+    if (!g_tex || g_gameW != dsc.Width || g_gameH != dsc.Height) {
+        if (g_tex) { g_tex->Release(); g_tex = nullptr; }
+        if (g_tex2x) { g_tex2x->Release(); g_tex2x = nullptr; }
+        if (FAILED(g_gameDev->CreateTexture(dsc.Width, dsc.Height, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &g_tex, NULL)))
+            return {};
+        if (FAILED(g_gameDev->CreateTexture(dsc.Width * 2, dsc.Height * 2, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &g_tex2x, NULL)))
+            g_tex2x = nullptr;
+        g_gameW = dsc.Width; g_gameH = dsc.Height;
+    }
+
+    // GPU copy of the current frame into our texture (no CPU locks involved)
+    Microsoft::WRL::ComPtr<IDirect3DSurface9> texSurf, swapBb;
+    if (FAILED(g_tex->GetSurfaceLevel(0, &texSurf)) ||
+        FAILED(g_gameDev->StretchRect(gameRt, nullptr, texSurf.Get(), nullptr, D3DTEXF_NONE)) ||
+        FAILED(g_swap->GetBackBuffer(0, D3DBACKBUFFER_TYPE_MONO, &swapBb)))
+        return {};
+
+    // Gr2D has already called EndScene before entering Present.
+    if (!g_sb && FAILED(g_gameDev->CreateStateBlock(D3DSBT_ALL, &g_sb))) return {};
+    if (FAILED(g_sb->Capture()) || FAILED(g_gameDev->BeginScene())) return {};
+    const HRESULT draw = RenderQuad(g_gameDev, g_tex, g_gameW, g_gameH, swapBb.Get());
+    const HRESULT endScene = g_gameDev->EndScene();
+    g_gameDev->SetRenderTarget(0, gameRt);
+    g_sb->Apply();
+    if (FAILED(draw) || FAILED(endScene)) return {};
+    return swapBb;
+}
+
 // ---- the game's D3D9 Present hook ----
 static HRESULT __stdcall HookPresent(void* This, const RECT* pSrc, const RECT* pDst, HWND hOverride, const RGNDATA* pDirty) {
     // late-bind the DirectInput device hook
@@ -296,86 +339,40 @@ static HRESULT __stdcall HookPresent(void* This, const RECT* pSrc, const RECT* p
             PatchDI8GetDeviceState((void*)pMse);
     }
 
-    if (This != g_gameDev || pSrc != nullptr || pDst != nullptr || hOverride != nullptr)
+    if (This != g_gameDev || (hOverride && hOverride != g_d3d9Window))
         return origPresent(This, pSrc, pDst, hOverride, pDirty);
 
-    RECT rc = {0,0,0,0};
-    if (g_d3d9Window) GetClientRect(g_d3d9Window, &rc);
-    if (!EnsureSwapChain((UINT)rc.right, (UINT)rc.bottom))
-        return origPresent(This, pSrc, pDst, hOverride, pDirty);
+    const unsigned shots = std::exchange(g_pendingScreenshots, 0u);
+    Microsoft::WRL::ComPtr<IDirect3DSurface9> gameRt, windowFrame;
+    if (!pSrc && !pDst && !hOverride && SUCCEEDED(g_gameDev->GetRenderTarget(0, &gameRt)))
+        windowFrame = RenderWindowFrame(gameRt.Get());
 
-    // Get the game's render target before switching to the window-sized surface.
-    IDirect3DSurface9* gameRt = nullptr;
-    if (FAILED(g_gameDev->GetRenderTarget(0, &gameRt)) || gameRt == nullptr)
-        return origPresent(This, pSrc, pDst, hOverride, pDirty);
-    D3DSURFACE_DESC dsc;
-    gameRt->GetDesc(&dsc);
-    if (dsc.Width == 0 || dsc.Height == 0) { gameRt->Release(); return origPresent(This, pSrc, pDst, hOverride, pDirty); }
-
-    // (re)create the frame-copy textures when the game's render size changes.
-    // RENDER_TARGET usage so they can be refreshed on the GPU via StretchRect
-    // (a plain POOL_DEFAULT texture cannot be written without CPU locks,
-    // and its LockRect always fails in D3D9).
-    if (!g_tex || g_gameW != dsc.Width || g_gameH != dsc.Height) {
-        if (g_tex) { g_tex->Release(); g_tex = nullptr; }
-        if (g_tex2x) { g_tex2x->Release(); g_tex2x = nullptr; }
-        if (FAILED(g_gameDev->CreateTexture(dsc.Width, dsc.Height, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &g_tex, NULL))) {
-            gameRt->Release();
-            return origPresent(This, pSrc, pDst, hOverride, pDirty);
+    // Capture this frame before either DISCARD swap chain presents it. During
+    // resize throttling or a failed upscale, the game surface is still complete.
+    if (shots) {
+        if (!gameRt) g_gameDev->GetBackBuffer(0, 0, D3DBACKBUFFER_TYPE_MONO, &gameRt);
+        auto frame = windowFrame ? windowFrame.Get() : gameRt.Get();
+        if (frame) {
+            for (unsigned i = 0; i < shots; ++i) SaveScreenshot(frame);
         }
-        if (FAILED(g_gameDev->CreateTexture(dsc.Width * 2, dsc.Height * 2, 1, D3DUSAGE_RENDERTARGET, D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &g_tex2x, NULL)))
-            g_tex2x = nullptr;
-        g_gameW = dsc.Width; g_gameH = dsc.Height;
     }
-
-    // GPU copy of the current frame into our texture (no CPU locks involved)
-    IDirect3DSurface9* texSurf = nullptr;
-    if (FAILED(g_tex->GetSurfaceLevel(0, &texSurf)) || texSurf == nullptr) {
-        gameRt->Release();
-        return origPresent(This, pSrc, pDst, hOverride, pDirty);
+    if (windowFrame) {
+        if (SUCCEEDED(g_swap->Present(nullptr, nullptr, nullptr, nullptr, 0))) return S_OK;
+        // Recreate only the failed swap chain. The device and its shader are still valid.
+        g_swap->Release();
+        g_swap = nullptr;
     }
-    HRESULT hrSr = g_gameDev->StretchRect(gameRt, NULL, texSurf, NULL, D3DTEXF_NONE);
-    texSurf->Release();
-    if (FAILED(hrSr)) { gameRt->Release(); return origPresent(This, pSrc, pDst, hOverride, pDirty); }
-
-    // draw into OUR swap chain's backbuffer
-    IDirect3DSurface9* swapBb = nullptr;
-    if (FAILED(g_swap->GetBackBuffer(0, D3DBACKBUFFER_TYPE_MONO, &swapBb)) || swapBb == nullptr) {
-        gameRt->Release();
-        return origPresent(This, pSrc, pDst, hOverride, pDirty);
-    }
-    // Gr2D has already called EndScene before entering Present.
-    HRESULT hr = g_gameDev->BeginScene();
-    if (SUCCEEDED(hr)) {
-        if (!g_sb) g_gameDev->CreateStateBlock(D3DSBT_ALL, &g_sb);
-        if (g_sb) g_sb->Capture();
-        hr = RenderQuad(g_gameDev, g_tex, g_gameW, g_gameH, swapBb);
-        const HRESULT endScene = g_gameDev->EndScene();
-        if (SUCCEEDED(hr)) hr = endScene;
-        if (g_sb) g_sb->Apply();
-    }
-    // D3DSWAPEFFECT_DISCARD makes the backbuffer undefined after Present.
-    if (SUCCEEDED(hr) && g_pendingScreenshots) {
-        --g_pendingScreenshots;
-        SaveScreenshot(swapBb);
-    }
-    swapBb->Release();
-    if (SUCCEEDED(hr)) hr = g_swap->Present(NULL, NULL, NULL, NULL, 0);
-    g_gameDev->SetRenderTarget(0, gameRt);
-    gameRt->Release();
-    if (FAILED(hr)) {
-        ReleaseOurResources();
-        return origPresent(This, pSrc, pDst, hOverride, pDirty);
-    }
-    return S_OK;
+    return origPresent(This, pSrc, pDst, hOverride, pDirty);
 }
 
 // ---- device creation / reset hooks ----
 static HRESULT __stdcall HookReset(void* This, D3DPRESENT_PARAMETERS* pParams) {
+    if (This != g_gameDev) return origReset(This, pParams);
+    g_pendingScreenshots = 0;
     ReleaseOurResources();
     HRESULT hr = origReset(This, pParams);
-    if (SUCCEEDED(hr) && This == g_gameDev)
-        ((IDirect3DDevice9*)This)->CreatePixelShader((const DWORD*)g_ps20_main, &g_shader);
+    if (SUCCEEDED(hr))
+        g_gameDev->CreatePixelShader((const DWORD*)g_ps20_main, &g_shader);
     return hr;
 }
 
