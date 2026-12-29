@@ -1,4 +1,5 @@
 ﻿#include "stdafx.h"
+#include <algorithm>
 #include "AddyLocations.h"
 #include "codecaves.h"
 #include "FixIme.h"
@@ -179,8 +180,38 @@ void Client::UpdateGameStartup() {
 	Memory::WriteByte(0x0068E709 + 1, 0x86);
 }
 
+namespace {
+	// GMS083 StatusBar.img/base：底栏 817×71，26 格快捷栏 466×80。
+	constexpr int kQuickSlotLeft = 815;
+	constexpr int kQuickSlotWidth = 466;
+	constexpr int kQuickSlotHeight = 80;
+	constexpr int kStatusBarHeight = 578;
+	constexpr int kStatusBarWidth = 817;
+	constexpr int kStatusBarBaseTop = 507;
+	int quickSlotTop;
+
+	bool IsStatusBarArea(int x, int y, bool quickSlotOpen) {
+		if (x < 580 || (x < kStatusBarWidth && y >= kStatusBarBaseTop))
+			return true;
+		return quickSlotOpen && x >= kQuickSlotLeft && x < kQuickSlotLeft + kQuickSlotWidth &&
+			y >= quickSlotTop && y < quickSlotTop + kQuickSlotHeight;
+	}
+
+	int __fastcall HitTestStatusBar(void* bar, void*, int x, int y, void** control) {
+		using HitTest = int(__thiscall*)(void*, int, int, void**);
+		const int hit = reinterpret_cast<HitTest>(0x008DE7DA)(bar, x, y, control);
+		// 保留聊天区、子控件和底栏的原生判定，让右侧透明区域的点击落到地图。
+		if (hit != 2 || (control && *control))
+			return hit;
+		const int open = *reinterpret_cast<const int*>(static_cast<const BYTE*>(bar) + 0xD10);
+		return IsStatusBarArea(x, y, open != 0) ? hit : 0;
+	}
+}
+
 void Client::UpdateResolution() {
-	nStatusBarY = Client::m_nGameHeight - 578;
+	const int centerX = m_nGameWidth / 2;
+	const int centerY = m_nGameHeight / 2;
+	nStatusBarY = m_nGameHeight - kStatusBarHeight;
 
 	Memory::CodeCave(AdjustStatusBar, dwStatusBarVPos, 5);
 	Memory::CodeCave(AdjustStatusBarBG, dwStatusBarBackgroundVPos, 5);
@@ -198,28 +229,34 @@ void Client::UpdateResolution() {
 	Memory::WriteByte(0x0059AC37, 0x90);	//NOP jnz
 	Memory::WriteByte(0x0059AC38, 0x90);
 	Memory::WriteByte(0x0059AC3E, 0xEB);	//jz -> jmp 始终走正常夹紧路径
-	Memory::WriteInt(dwViewPortHeight + 3, m_nGameHeight);//lea eax,[esi+eax-600]
-	Memory::WriteInt(dwViewPortWidth + 3, m_nGameWidth);	//lea eax,[ecx+eax-800]
+	// CWnd::OnMoveWnd 用窗口右/下边缘与屏幕边缘的差值判断吸附。
+	Memory::WriteInt(dwViewPortWidth + 3, -m_nGameWidth);
+	Memory::WriteInt(dwViewPortHeight + 3, -m_nGameHeight);
 
 	Memory::WriteInt(dwToolTipLimitVPos + 1, m_nGameHeight - 1); //mov eax,599 ; CUIToolTip::MakeLayer
 	Memory::WriteInt(dwToolTipLimitHPos + 1, m_nGameWidth - 1); //mov eax,799 ; CUIToolTip::MakeLayer
 
-	Memory::WriteInt(dwTempStatToolTipDraw + 3, -m_nGameWidth + 6); //lea eax,[eax+ecx-797] ; CTemporaryStatView::ShowToolTip
-	Memory::WriteInt(dwTempStatToolTipFind + 3, -m_nGameWidth + 6); //lea eax,[eax+ecx-797] ; CTemporaryStatView::FindIcon
-	Memory::WriteInt(dwTempStatIconVPos + 2, (m_nGameHeight / 2) - 23);	//sub ebx,277 ; Skill icon buff y-pos
-	Memory::WriteInt(dwTempStatIconHpos + 3, (m_nGameWidth / 2) - 3);	//lea eax,[eax+esi+397] ; Skill icon buff x-pos
-	Memory::WriteInt(dwTempStatCoolTimeVPos + 2, (m_nGameHeight / 2) - 23);	//sub ebx,277 ; Skill icon cooltime y-pos
-	Memory::WriteInt(dwTempStatCoolTimeHPos + 3, (m_nGameWidth / 2) - 3);	//lea eax,[eax+esi+397] ; Skill icon cooltime x-pos
+	// CTemporaryStatView：图标、倒计时、悬停和点击共用距右边缘 3 像素的边界。
+	const int buffRight = m_nGameWidth - 3;
+	Memory::WriteInt(dwTempStatToolTipDraw + 3, -buffRight);
+	Memory::WriteInt(dwTempStatToolTipFind + 3, -buffRight);
+	Memory::WriteInt(dwTempStatIconVPos + 2, centerY - 23);
+	Memory::WriteInt(dwTempStatIconHpos + 3, buffRight - centerX);
+	Memory::WriteInt(dwTempStatCoolTimeVPos + 2, centerY - 23);
+	Memory::WriteInt(dwTempStatCoolTimeHPos + 3, buffRight - centerX);
 
-	// 长键盘整体Y轴偏移：键位坐标(Array_ptShortKeyPos)是相对底框的，
-	// 底框移动时按键自动跟随，因此只需偏移底框，不要再改键位数组(否则加倍)。
-	Memory::WriteInt(dwQuickSlotInitVPos + 1, m_nGameHeight + 1 + quickSlotYOffset);//add eax,533
-	Memory::WriteInt(dwQuickSlotInitHPos + 1, 815); //push 647 //hd800
-	Memory::WriteInt(dwQuickSlotVPos + 2, m_nGameHeight + 1 + quickSlotYOffset);//add esi,533
-	Memory::WriteInt(dwQuickSlotHPos + 1, 815); //push 647 //hd800
-	// 命中判定基准同样随底框走，不额外偏移
-	Memory::WriteInt(dwQuickSlotCWndVPos + 2, (600 - m_nGameHeight) / 2 - 427 - 20); //lea edi,[eax-427]
-	Memory::WriteInt(dwQuickSlotCWndHPos + 2, -815); //lea ebx,[eax-647]
+	// 绘制用屏幕坐标；展开时上移一栏，鼠标命中用状态栏局部坐标。
+	const int closedY = m_nGameHeight + 1 + quickSlotYOffset;
+	quickSlotTop = closedY - kQuickSlotHeight - nStatusBarY;
+	Memory::WriteInt(dwQuickSlotInitVPos + 1, closedY);
+	Memory::WriteInt(dwQuickSlotInitHPos + 1, kQuickSlotLeft);
+	Memory::WriteInt(dwQuickSlotVPos + 2, closedY);
+	Memory::WriteInt(dwQuickSlotHPos + 1, kQuickSlotLeft);
+	Memory::WriteInt(dwQuickSlotCWndVPos + 2, -quickSlotTop);
+	Memory::WriteInt(dwQuickSlotCWndHPos + 2, -kQuickSlotLeft);
+	// 保留原生子控件的判定范围，仅在快捷栏上移到原范围之外时扩展。
+	Memory::WriteInt(0x008DE8A9 + 3, (std::min)(quickSlotTop, kStatusBarBaseTop - kQuickSlotHeight));
+	Memory::WriteInt(0x00B3BAA4, reinterpret_cast<DWORD>(&HitTestStatusBar)); // CUIStatusBar::HitTest
 
 	//Memory::WriteInt(dwByteAvatarMegaHPos + 1, m_nGameWidth + 100); //push 800 ; CAvatarMegaphone::ByeAvatarMegaphone ; IWzVector2D::RelMove ##BAK
 	Memory::WriteInt(dwByteAvatarMegaHPos + 1, m_nGameWidth); //push 800 ; CAvatarMegaphone::ByeAvatarMegaphone ; IWzVector2D::RelMove
@@ -229,11 +266,25 @@ void Client::UpdateResolution() {
 	Memory::WriteInt(0x00437181 + 1, m_nGameWidth);	//mov esi,800 ; CreateWnd
 	Memory::WriteInt(0x0053808B + 1, m_nGameHeight);//push 600
 	Memory::WriteInt(0x00538091 + 1, m_nGameWidth);	//push 800 ; RelMove?
-	Memory::WriteInt(0x004CC160 + 1, m_nGameWidth);	//mov [ebp-16],800 ; CreateWnd
-	Memory::WriteInt(0x004CC2C5 + 2, m_nGameHeight);//cmp ecx,600
-	Memory::WriteInt(0x004CC2B0 + 1, m_nGameWidth);	//mov eax,800 ; CreateWnd
-	Memory::WriteInt(0x004D59B2 + 1, m_nGameHeight);//mov eax,800
-	Memory::WriteInt(0x004D599D + 1, m_nGameWidth);	//mov eax,800 ; CreateWnd
+	// 两种编辑框都在测量后另加行高和 7 像素边距。替换原有 16 字节的超宽回退，保留能放下的文本。
+	const int imeWidth = m_nGameWidth - 7;
+	unsigned char limitImeWidth[] = {
+		0xB8, 0, 0, 0, 0, // mov eax, imeWidth
+		0x2B, 0x46, 0x7C, // sub eax, [esi+7Ch]  ; 行高
+		0x39, 0x45, 0xF0, // cmp [ebp-10h], eax  ; 实测文本宽度
+		0x7E, 0x03,       // jle 下方原生布局代码
+		0x89, 0x45, 0xF0  // mov [ebp-10h], eax
+	};
+	memcpy(limitImeWidth + 1, &imeWidth, sizeof(imeWidth));
+	Memory::WriteByteArray(0x004CC157, limitImeWidth, sizeof(limitImeWidth));
+	Memory::WriteByteArray(0x004D5844, limitImeWidth, sizeof(limitImeWidth));
+	Memory::WriteInt(0x004CC2C5 + 2, m_nGameHeight);
+	Memory::WriteInt(0x004CC2B0 + 1, m_nGameWidth);
+	Memory::WriteInt(0x004D59B2 + 2, m_nGameHeight);
+	Memory::WriteInt(0x004D599D + 1, m_nGameWidth);
+	// 鼠标旁的 80×39 菜单，右边和下边都要限制在游戏窗口内。
+	Memory::WriteInt(0x0085F341 + 2, m_nGameHeight);
+	Memory::WriteInt(0x0085F361 + 1, m_nGameHeight - 39);
 	Memory::WriteInt(0x0085F36C + 2, m_nGameWidth);	//cmp edx,800
 	Memory::WriteInt(0x0085F374 + 1, m_nGameWidth - 80);	//mov ecx,720 ; CreateDlg
 	Memory::WriteInt(0x008EBC58 + 1, m_nGameHeight);//mov eax,600
@@ -253,7 +304,7 @@ void Client::UpdateResolution() {
 	Memory::WriteInt(0x005386F5 + 1, m_nGameWidth);	//push 800 ; CField::DrawFearEffect
 	Memory::WriteInt(0x0055B808 + 1, m_nGameHeight);//push 600
 	Memory::WriteInt(0x0055B80D + 1, m_nGameWidth);	//mov edi,800
-	Memory::WriteInt(0x0055B884 + 1, m_nGameWidth);	//push 600 ; RelMove?
+	Memory::WriteInt(0x0055B884 + 1, m_nGameHeight); // CField_LimitedView::Init 黑色遮罩填充高度
 	Memory::WriteInt(0x007E15BE + 1, m_nGameWidth);	//push 800 ; CreateWnd
 	Memory::WriteInt(0x007E16B9 + 1, m_nGameHeight);//push 600
 	Memory::WriteInt(0x007E16BE + 1, m_nGameWidth);	//push 800 ; CWnd::GetCanvas //!!length of server message at top
@@ -288,14 +339,17 @@ void Client::UpdateResolution() {
 	Memory::WriteInt(0x006404F8 + 1, m_nGameWidth);	//mov ecx,800
 	Memory::WriteInt(0x00640618 + 1, m_nGameHeight);//mov ecx,600
 	Memory::WriteInt(0x00640690 + 1, m_nGameHeight);//mov ecx,600
-	Memory::WriteInt(0x0064061D + 1, m_nGameHeight);//mov ecx,600
 	Memory::WriteInt(0x0064064B + 1, m_nGameHeight);//mov ecx,600
 	Memory::WriteInt(0x00640606 + 1, m_nGameWidth);	//mov ecx,800
 	Memory::WriteInt(0x0064067E + 1, m_nGameWidth);	//mov ecx,800
 	Memory::WriteInt(0x00640639 + 1, m_nGameWidth);	//mov ecx,800
 	Memory::WriteInt(0x0064043E + 1, (unsigned int)floor(m_nGameWidth / 2));	//mov edi,400
 	Memory::WriteInt(0x00640443 + 1, (unsigned int)floor(m_nGameHeight / 2));	//mov esi,300
-	Memory::WriteInt(0x00640626 + 1, (unsigned int)floor(m_nGameWidth / 2));	//add eax,400 ; bunch of modulus stuff
+	// CMapLoadable::TransientLayer_Weather 四个方向的粒子终点。
+	Memory::WriteInt(0x00640626 + 1, centerX);
+	Memory::WriteInt(0x00640656 + 2, -centerX);
+	Memory::WriteInt(0x006406B5 + 2, -centerY);
+	Memory::WriteInt(0x006406FA + 2, centerY);
 
 	Memory::WriteInt(0x00641038 + 2, m_nGameHeight);//??possibly related to player display
 	Memory::WriteInt(0x0064103F + 2, m_nGameWidth);//??possibly related to player display
@@ -358,19 +412,13 @@ void Client::UpdateResolution() {
 	Memory::WriteInt(0x007E1CB7 + 1, m_nGameWidth);	//push 800
 	Memory::WriteInt(0x008D82F5 + 1, m_nGameHeight - 22);	//push 578
 	Memory::WriteInt(0x008D82FA + 1, m_nGameWidth);	//push 800 ; CreateWnd?
-	Memory::WriteInt(0x00935870 + 1, (unsigned int)floor(m_nGameHeight / 2));	//push 300
-	Memory::WriteInt(0x0093586B + 1, m_nGameWidth);	// push 800 ; RelMove? (Skills)
 	Memory::WriteInt(0x009DFD5C + 1, m_nGameWidth);	//mov ecx,800
 	Memory::WriteInt(0x009DFED2 + 1, m_nGameHeight);//mov ecx,600	; IWzVector2D::RelMove
 	Memory::WriteInt(0x009F6ADD + 1, (unsigned int)floor(m_nGameHeight / 2)); //push 300 ; MapleStoryClass
-	Memory::WriteInt(0x006D50D8 + 1, m_nGameHeight);//push 600
 	Memory::WriteInt(0x0074BAA9 + 1, m_nGameHeight);//push 600
 	Memory::WriteInt(0x0074B951 + 1, m_nGameHeight);//push 600
 	Memory::WriteInt(0x0074B4A2 + 1, m_nGameHeight);//push 600
 	Memory::WriteInt(0x0074B3B7 + 1, m_nGameHeight);//push 600
-	Memory::WriteInt(0x006421B3 + 1, m_nGameHeight);//push 600 ; CSoundMan::PlayBGM
-
-	Memory::WriteInt(0x0059EB49 + 1, m_nGameHeight);//push 600 ; CSoundMan::PlayBGM
 	Memory::WriteInt(0x008D247B + 1, m_nGameHeight - 33);	//push 567 ; IWzVector2D::RelMove
 	Memory::WriteInt(0x008DEB93 + 1, m_nGameHeight - 20);	//push 580
 	Memory::WriteInt(0x008DEE2F + 1, m_nGameHeight - 20);	//push 580
@@ -394,16 +442,22 @@ void Client::UpdateResolution() {
 	Memory::WriteInt(0x00BE2738, (unsigned int)floor(m_nGameWidth / 2));	// dd 400
 	Memory::WriteInt(0x00BE2DF4, (unsigned int)floor(m_nGameHeight / 2));	// dd 300
 	Memory::WriteInt(0x00BE2DF0, (unsigned int)floor(m_nGameWidth / 2));	// dd 400
-	Memory::WriteInt(0x00640656 + 2, (unsigned int)floor(-m_nGameWidth / 2));		//add edi,-400 ;
 
 	Memory::WriteInt(0x006CE4C6 + 1, (unsigned int)floor(-m_nGameWidth / 2));		//push -400 ;
 	Memory::WriteInt(0x009E2E85 + 1, (unsigned int)floor(-m_nGameHeight / 2));	//push -300		overall screen visible UI scaling
 	Memory::WriteInt(0x009E2E8B + 1, (unsigned int)floor(-m_nGameWidth / 2));		//push -400 ;	overall screen visible UI scaling
 
-	Memory::WriteInt(0x0093519A + 1, (unsigned int)floor(-m_nGameHeight / 2));	//push -300 ;
-	Memory::WriteInt(0x00954433 + 1, (unsigned int)floor(-m_nGameHeight / 2));	//push -300 ;
-	Memory::WriteInt(0x00981555 + 1, (unsigned int)floor(-m_nGameHeight / 2));	//push -300 ;
-	Memory::WriteInt(0x00981F7A + 2, (unsigned int)floor(-m_nGameHeight / 2));	//push -300 ;
+	// CUserLocal::DrawCombo：连击数字与底图均距右侧 50 像素，奖励特效锚定右边缘。
+	Memory::WriteInt(0x00960581 + 3, m_nGameWidth - 50);
+	Memory::WriteInt(0x00960839 + 1, m_nGameWidth - 50);
+	Memory::WriteInt(0x00960C67 + 1, m_nGameWidth);
+	Memory::WriteInt(0x00960DED + 1, m_nGameWidth);
+
+	// CAnimationDisplayer::Effect_RewardRullet：三层转盘与地图特效共用中心上方 40 像素的锚点。
+	for (DWORD pushY : { 0x0043D260, 0x0043D3E2, 0x0043D5C8 }) {
+		Memory::WriteInt(pushY + 1, centerY - 40);
+		Memory::WriteInt(pushY + 6, centerX);
+	}
 
 	Memory::WriteInt(0x0066BACE + 2, (unsigned int)floor(-m_nGameWidth / 2));		//and ecx,-400
 	Memory::WriteInt(0x009B76BD + 3, (unsigned int)floor(-m_nGameHeight / 2));	//push -300
@@ -412,6 +466,7 @@ void Client::UpdateResolution() {
 	Memory::WriteInt(0x009F7078 + 1, m_nGameHeight);//??related to application dimensions	//(ragezone release merge)//thanks mr mr of ragezone for these addresses
 	Memory::WriteInt(0x009F707D + 1, m_nGameWidth);//??related to application dimensions
 
+	Memory::WriteInt(0x0048B96A + 1, m_nGameWidth); // CChatBalloon::MakeScreenBalloon：水平居中怪物的 screenChat 台词（如 Balrog）
 	Memory::WriteInt(0x0058C8A6 + 1, m_nGameWidth);//??
 
 	Memory::WriteInt(0x004EDABF + 1, m_nGameHeight);//??
@@ -419,14 +474,28 @@ void Client::UpdateResolution() {
 	Memory::WriteInt(0x00991854 + 1, m_nGameHeight);//??unknown cwnd function
 	Memory::WriteInt(0x0099185F + 1, (m_nGameWidth / 2) - 134);//??unknown cwnd function
 	Memory::WriteInt(0x00991867 + 1, (m_nGameWidth / 2) - 133);//??unknown cwnd function
-	Memory::WriteInt(0x00992BA7 + 1, (unsigned int)floor(m_nGameWidth / 2));//??unknown cwnd function, possibly related to cutildlg
-	Memory::WriteInt(0x00992BAC + 1, (unsigned int)floor(m_nGameHeight / 2));//??unknown cwnd function, possibly related to cutildlg
+	Memory::WriteInt(0x00992BA7 + 1, centerY); // CUtilDlg：先压入 Y，再压入 X
+	Memory::WriteInt(0x00992BAC + 1, centerX);
+	Memory::WriteInt(0x00994C93 + 1, m_nGameHeight); // CUIChannelShift 频道选择
+	Memory::WriteInt(0x00994CAC + 1, centerX - 218); // 窗口宽 436
+
+	// 以下窗口用背景图尺寸计算居中位置，保留各自的纵向偏移。
+	Memory::WriteInt(0x005EB45A + 1, m_nGameHeight); // ItemMegaphone
+	Memory::WriteInt(0x005EB464 + 1, m_nGameWidth);
+	Memory::WriteInt(0x007E9ABC + 1, m_nGameHeight); // InitialQuiz
+	Memory::WriteInt(0x007E9ACD + 1, m_nGameWidth);
+	Memory::WriteInt(0x007EB409 + 1, m_nGameHeight); // SpeedQuiz
+	Memory::WriteInt(0x007EB41A + 1, m_nGameWidth);
+	Memory::WriteInt(0x007F2007 + 1, m_nGameHeight); // SkillUp
+	Memory::WriteInt(0x007F201B + 1, m_nGameWidth);
 
 	Memory::WriteInt(0x007E1E07 + 2, m_nGameWidth);//??related to displaying server message at top of screen
 	Memory::WriteInt(0x007E19CA + 2, m_nGameWidth);//??related to displaying server message at top of screen
 
-	Memory::WriteInt(0x005362B2 + 1, (m_nGameWidth / 2) - 129);//??related to boss bar
-	Memory::WriteInt(0x005364AA + 2, (m_nGameWidth / 2) - 128);//??related to boss bar
+	// CClock：地图和活动倒计时窗口均宽 258 像素。
+	Memory::WriteInt(0x005362B2 + 1, centerX - 129);
+	Memory::WriteInt(0x005364AA + 2, centerX - 129);
+	Memory::WriteInt(0x00A24D0B + 1, centerX - 129);
 
 	Memory::WriteInt(0x00592A08 + 1, (m_nGameWidth / 2) - 125);//??likely related to mouse pos
 
@@ -435,8 +504,6 @@ void Client::UpdateResolution() {
 
 	Memory::WriteInt(0x008C069F + 1, (m_nGameHeight / 2) - 14);//??related to status bar
 	Memory::WriteInt(0x008C06A4 + 1, (m_nGameWidth / 2) - 158);//???related to status bar
-
-	Memory::WriteInt(0x00A24D0B + 1, (m_nGameWidth / 2) - 129);//??
 
 	Memory::WriteInt(0x00BE273C, 128);//??
 	Memory::WriteByte(0x00A5FC2B, 0x05);//??
@@ -479,8 +546,6 @@ void Client::UpdateResolution() {
 	Memory::WriteInt(0x0045B337 + 1, m_nGameWidth);//related to smega display  //likely screen area where pop up starts for smega
 	Memory::WriteInt(0x0045B417 + 1, m_nGameWidth - 225);//smega with avatar x axis for duration on screen
 
-	Memory::WriteInt(0x007C2531 + 1, m_nGameHeight - 80);//??
-
 	//Memory::WriteInt(0x0089B796 + 2, m_nGameHeight - 18);//???related to exp gain/item pick up msg
 	//Memory::WriteInt(0x0089BA03 + 1, m_nGameHeight - 96); //??related to exp gain/item pick up msg
 	//Memory::WriteInt(0x008D3F73 + 1, m_nGameHeight - 93);//bottom frame, white area
@@ -488,10 +553,6 @@ void Client::UpdateResolution() {
 	//Memory::WriteInt(0x008D8353 + 1, m_nGameHeight - 46); //bottom frame, character level
 	//Memory::WriteInt(0x008D83D1 + 1, m_nGameHeight - 55); //role
 	//Memory::WriteInt(0x008D8470 + 1, m_nGameHeight - 40); //name of character
-
-	//Memory::WriteInt(0x008DE850 + 1, 580);//quickslotcheckX//interactivity of bottom buttoms
-	//Memory::WriteInt(0x008DE896 + 1, 647);//quickslotcheckX//interactivity of bottom buttoms
-	//Memory::WriteInt(0x008DE82B + 1, 507);///quickslotcheckY //interactivity of bottom buttoms
 
 	//Memory::WriteInt(0x008DA11C + 1, m_nGameHeight - 19);//??likely various status bar UI components
 	//Memory::WriteInt(0x008DA3D4 + 1, m_nGameHeight - 56); //exphpmp % labels
@@ -547,17 +608,8 @@ void Client::UpdateResolution() {
 
 	Memory::WriteInt(0x0052418C + 1, m_nGameHeight - 102 - 10);//party quest available pop-up y axis		my first address find own my own
 
-	Memory::WriteInt(0x00523092 + 1, 423);// 交易申请气泡x坐标
-	Memory::WriteInt(0x0052336D + 1, m_nGameWidth - 942 + 26 + 37 + 62);//various requests like party, guild, friend, family, invites that pop up //Party Invite
-	Memory::WriteInt(0x00522E79 + 1, m_nGameWidth - 942 + 26 + 37 + 62);//various requests like party, guild, friend, family, invites that pop up //friend request
-	Memory::WriteInt(0x00522C87 + 1, m_nGameWidth - 942 + 26 + 37 + 62);//various requests like party, guild, friend, family, invites that pop up	// Guild Invite
-	//Memory::WriteInt(0x005235A9 + 1, m_nGameWidth - 942);//various requests like party, guild, friend, family, invites that pop up	// Quest Complete, currently unneeded as working without it
-	Memory::WriteInt(0x0052379F + 1, m_nGameWidth - 942 + 26 + 37 + 62);//various requests like party, guild, friend, family, invites that pop up//??
-	Memory::WriteInt(0x00523991 + 1, m_nGameWidth - 942 + 26 + 37 + 62);//various requests like party, guild, friend, family, invites that pop up/??
-	Memory::WriteInt(0x00523BC5 + 1, m_nGameWidth - 942 + 26 + 37 + 62);//various requests like party, guild, friend, family, invites that pop up/??
-	Memory::WriteInt(0x00523DC5 + 1, m_nGameWidth - 942 + 26 + 37 + 62);//various requests like party, guild, friend, family, invites that pop up// ??
-	Memory::WriteInt(0x00523FB7 + 1, m_nGameWidth - 942 + 26 + 37 + 62);//various requests like party, guild, friend, family, invites that pop up// ??
-	Memory::WriteInt(0x005243EF + 1, m_nGameWidth - 942 + 26 + 37 + 62);//various requests like party, guild, friend, family, invites that pop up//??
+	// CUIFadeYesNo：邀请与任务气泡跟随左侧固定底栏，保留原版 X=464 和交易气泡的独立位置。
+	Memory::WriteInt(0x00523092 + 1, 423);
 
 	//Memory::WriteInt(0x008D326E + 1, m_nGameHeight - 85); //smol buttoms right of chat box (all - 85 ones)
 	//Memory::WriteInt(0x008D32F5 + 1, m_nGameHeight - 85);
@@ -793,12 +845,9 @@ void Client::Chinese() {
 
 void Client::LongQuickSlot() {
 	// CUIStatusBar::OnCreate
-	Memory::WriteByte(0x008D155C + 1, 0xF0); // Draw rest of quickslot bar
-	Memory::WriteByte(0x008D155C + 2, 0x03);
-	Memory::WriteByte(0x008D182E + 1, 0xF0); // Draw rest of hotkeys
-	Memory::WriteByte(0x008D182E + 2, 0x03);
-	Memory::WriteByte(0x008D1AC0 + 1, 0xF0); // Draw rest of cooldowns, who tf knows why. TY Rulax
-	Memory::WriteByte(0x008D1AC0 + 2, 0x03);
+	Memory::WriteInt(0x008D155C + 1, kQuickSlotWidth);
+	Memory::WriteInt(0x008D182E + 1, kQuickSlotWidth);
+	Memory::WriteInt(0x008D1AC0 + 1, kQuickSlotWidth);
 
 	//----CQuickslotKeyMappedMan::CQuickslotKeyMappedMan?????
 	Memory::WriteInt(0x0072B7CE + 1, (DWORD)&Array_aDefaultQKM_0);
@@ -825,14 +874,16 @@ void Client::LongQuickSlot() {
 	Memory::WriteByte(0x008D7F1E + 2, 0x85);
 	Memory::WriteInt(0x008D7F1E + 3, (DWORD)&Array_Expanded);
 
-	//----CUIStatusBar::CQuickSlot::GetPosByIndex
-	Memory::WriteInt(0x008DE94D + 2, (DWORD)&Array_ptShortKeyPos);
-	Memory::WriteInt(0x008DE955 + 2, (DWORD)&Array_ptShortKeyPos + 4);
-	Memory::WriteByte(0x008DE941 + 2, 0x1A); //change cmp 8 --> cmp 26
-
-	//CUIStatusBar::GetShortCutIndexByPos
-	Memory::WriteInt(0x008DE8F4 + 1, (DWORD)&Array_ptShortKeyPos_Fixed_Tooltips + 4);
-	Memory::WriteByte(0x008DE926 + 1, 0x3E);
+	// GetPosByIndex 和 GetShortCutIndexByPos 共用同一组 32×32 键位。
+	static POINT positions[26];
+	for (int i = 0; i < _countof(positions); ++i)
+		positions[i] = { 7 + i % 13 * 35, 8 + i / 13 * 33 };
+	Memory::WriteInt(0x008DE94D + 2, reinterpret_cast<DWORD>(&positions[0].x));
+	Memory::WriteInt(0x008DE955 + 2, reinterpret_cast<DWORD>(&positions[0].y));
+	Memory::WriteByte(0x008DE941 + 2, _countof(positions));
+	Memory::WriteInt(0x008DE8F4 + 1, reinterpret_cast<DWORD>(&positions[0].y));
+	// 原指令 cmp esi, imm32 比较遍历指针，结束地址在 +2。
+	Memory::WriteInt(0x008DE926 + 2, reinterpret_cast<DWORD>(positions + _countof(positions)));
 
 	//CUIStatusBar::CQuickSlot::DrawSkillCooltime
 	Memory::WriteByte(0x008E099F + 3, 0x1A);
