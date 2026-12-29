@@ -1,6 +1,6 @@
-#pragma once
+﻿#pragma once
 // D3D9 post-process upscale filter (sharp-bilinear-2x-prescale).
-// The game renders via Gr2D_DX9.dll (D3D9) into a fixed 1280x720 backbuffer,
+// The game renders via Gr2D_DX9.dll at the configured game resolution,
 // and its own Present stretch to the window is nearest-neighbor (blocky).
 // We hook the game device's Present: copy its render target into a texture,
 // then two passes:
@@ -110,6 +110,35 @@ static D3D9CreateDeviceFn origCreateDevice = nullptr;
 static D3D9ResetFn origReset = nullptr;
 static D3D9PresentFn origPresent = nullptr;
 
+// GMS083: only the Scroll Lock overload of CScreenShot::SaveFullScreenToJpg.
+static auto origSaveFullScreenToJpg = reinterpret_cast<void(__cdecl*)(HWND)>(0x00744D27);
+static unsigned g_pendingScreenshots = 0;
+
+static void __cdecl RequestScreenshot(HWND window) {
+    if (!g_swap || window != g_d3d9Window)
+        return origSaveFullScreenToJpg(window);
+    ++g_pendingScreenshots;
+}
+
+static void SaveScreenshot(IDirect3DSurface9* frame) {
+    // Gr2D_DX9 already imports D3DX9_31. Save the entire window-sized surface;
+    // Gr2D's desktop capture crops it to the game's unscaled width and height.
+    using SaveSurface = HRESULT(WINAPI*)(LPCSTR, int, IDirect3DSurface9*, const PALETTEENTRY*, const RECT*);
+    constexpr int D3DXIFF_JPG = 1;
+    HMODULE d3dx = GetModuleHandleW(L"d3dx9_31.dll");
+    auto save = d3dx ? reinterpret_cast<SaveSurface>(GetProcAddress(d3dx, "D3DXSaveSurfaceToFileA")) : nullptr;
+    if (!save) return origSaveFullScreenToJpg(g_d3d9Window);
+
+    // Keep the client's folder and sequence number. Release its ZXString with its own allocator.
+    const auto getPicName = reinterpret_cast<void(__cdecl*)(char**)>(0x00744F56);
+    const auto releaseString = reinterpret_cast<void(__thiscall*)(char**)>(0x004062DF);
+    char* path = nullptr;
+    getPicName(&path);
+    if (path && *path && SUCCEEDED(save(path, D3DXIFF_JPG, frame, nullptr, nullptr)))
+        MessageBeep(MB_OK);
+    releaseString(&path);
+}
+
 // Drop all our device-owned objects (after a game-initiated Reset they die).
 static void ReleaseOurResources() {
     if (g_sb) { g_sb->Release(); g_sb = nullptr; }
@@ -154,7 +183,7 @@ static bool EnsureSwapChain(UINT winW, UINT winH) {
 }
 
 // Two-pass draw with sharp-bilinear edge-sharpening.
-// On entry the render target is our swap chain's backbuffer.
+// finalRt is the window-sized backbuffer of our additional swap chain.
 //
 // Pass 1 (no shader): POINT-sample source → 2x render-target texture.
 // Each source pixel becomes a 2×2 block of identical output pixels.
@@ -165,19 +194,9 @@ static bool EnsureSwapChain(UINT winW, UINT winH) {
 //
 // If g_tex2x is unavailable, both passes collapse to a single pass
 // from the source with the shader (the original fallback).
-static void RenderQuad(IDirect3DDevice9* dev, IDirect3DTexture9* tex, UINT texW, UINT texH) {
-    if (!dev || !tex) return;
-    IDirect3DSurface9* finalRt = nullptr;
-    if (FAILED(dev->GetRenderTarget(0, &finalRt)) || finalRt == nullptr) return;
-    D3DSURFACE_DESC d;
-    finalRt->GetDesc(&d);
-    UINT w = d.Width, h = d.Height;
-    if (w == 0 || h == 0) { finalRt->Release(); return; }
-
-    if (!g_sb)
-        dev->CreateStateBlock(D3DSBT_ALL, &g_sb);
-    if (g_sb)
-        g_sb->Capture(); // capture the game's state
+static HRESULT RenderQuad(IDirect3DDevice9* dev, IDirect3DTexture9* tex, UINT texW, UINT texH,
+                          IDirect3DSurface9* finalRt) {
+    const UINT w = g_swapW, h = g_swapH;
 
     struct V { float x, y, z, rhw; DWORD color; float u, v; };
 
@@ -214,15 +233,15 @@ static void RenderQuad(IDirect3DDevice9* dev, IDirect3DTexture9* tex, UINT texW,
                 verts2x[1] = { (float)(texW * 2) - 0.5f, -0.5f, 0.5f, 1.0f, 0xFFFFFFFF, 1.0f, 0.0f };
                 verts2x[2] = { -0.5f, (float)(texH * 2) - 0.5f, 0.5f, 1.0f, 0xFFFFFFFF, 0.0f, 1.0f };
                 verts2x[3] = { (float)(texW * 2) - 0.5f, (float)(texH * 2) - 0.5f, 0.5f, 1.0f, 0xFFFFFFFF, 1.0f, 1.0f };
-                dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, verts2x, sizeof(V));
-                have2x = true;
+                have2x = SUCCEEDED(dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, verts2x, sizeof(V)));
             }
         }
         if (tex2xSurf) tex2xSurf->Release();
     }
 
     // --- Pass 2: sharp-bilinear → swap chain backbuffer ---
-    dev->SetRenderTarget(0, finalRt);
+    HRESULT hr = dev->SetRenderTarget(0, finalRt);
+    if (FAILED(hr)) return hr;
     D3DVIEWPORT9 vpFinal = { 0, 0, w, h, 0.0f, 1.0f };
     dev->SetViewport(&vpFinal);
 
@@ -262,11 +281,7 @@ static void RenderQuad(IDirect3DDevice9* dev, IDirect3DTexture9* tex, UINT texW,
     verts[1] = { (float)w - 0.5f, -0.5f, 0.5f, 1.0f, 0xFFFFFFFF, 1.0f, 0.0f };
     verts[2] = { -0.5f, (float)h - 0.5f, 0.5f, 1.0f, 0xFFFFFFFF, 0.0f, 1.0f };
     verts[3] = { (float)w - 0.5f, (float)h - 0.5f, 0.5f, 1.0f, 0xFFFFFFFF, 1.0f, 1.0f };
-    dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, verts, sizeof(V));
-    finalRt->Release();
-
-    if (g_sb)
-        g_sb->Apply(); // restore the game's state
+    return dev->DrawPrimitiveUP(D3DPT_TRIANGLESTRIP, 2, verts, sizeof(V));
 }
 
 // ---- the game's D3D9 Present hook ----
@@ -289,7 +304,7 @@ static HRESULT __stdcall HookPresent(void* This, const RECT* pSrc, const RECT* p
     if (!EnsureSwapChain((UINT)rc.right, (UINT)rc.bottom))
         return origPresent(This, pSrc, pDst, hOverride, pDirty);
 
-    // read the game's render target (current frame) into a system surface
+    // Get the game's render target before switching to the window-sized surface.
     IDirect3DSurface9* gameRt = nullptr;
     if (FAILED(g_gameDev->GetRenderTarget(0, &gameRt)) || gameRt == nullptr)
         return origPresent(This, pSrc, pDst, hOverride, pDirty);
@@ -329,10 +344,23 @@ static HRESULT __stdcall HookPresent(void* This, const RECT* pSrc, const RECT* p
         gameRt->Release();
         return origPresent(This, pSrc, pDst, hOverride, pDirty);
     }
-    g_gameDev->SetRenderTarget(0, swapBb);
+    // Gr2D has already called EndScene before entering Present.
+    HRESULT hr = g_gameDev->BeginScene();
+    if (SUCCEEDED(hr)) {
+        if (!g_sb) g_gameDev->CreateStateBlock(D3DSBT_ALL, &g_sb);
+        if (g_sb) g_sb->Capture();
+        hr = RenderQuad(g_gameDev, g_tex, g_gameW, g_gameH, swapBb);
+        const HRESULT endScene = g_gameDev->EndScene();
+        if (SUCCEEDED(hr)) hr = endScene;
+        if (g_sb) g_sb->Apply();
+    }
+    // D3DSWAPEFFECT_DISCARD makes the backbuffer undefined after Present.
+    if (SUCCEEDED(hr) && g_pendingScreenshots) {
+        --g_pendingScreenshots;
+        SaveScreenshot(swapBb);
+    }
     swapBb->Release();
-    RenderQuad(g_gameDev, g_tex, g_gameW, g_gameH);
-    HRESULT hr = g_swap->Present(NULL, NULL, NULL, NULL, 0);
+    if (SUCCEEDED(hr)) hr = g_swap->Present(NULL, NULL, NULL, NULL, 0);
     g_gameDev->SetRenderTarget(0, gameRt);
     gameRt->Release();
     if (FAILED(hr)) {
@@ -394,5 +422,6 @@ inline void HookD3D9Upscale(bool bEnable) {
     if (!bEnable) return;
     origDirect3DCreate9 = (D3D9CreateFn)GetProcAddress(LoadLibraryA("d3d9.dll"), "Direct3DCreate9");
     if (!origDirect3DCreate9) return;
-    Memory::SetHook(true, (void**)&origDirect3DCreate9, (void*)HookDirect3DCreate9);
+    if (Memory::SetHook(true, (void**)&origDirect3DCreate9, (void*)HookDirect3DCreate9))
+        Memory::SetHook(true, (void**)&origSaveFullScreenToJpg, (void*)RequestScreenshot);
 }
