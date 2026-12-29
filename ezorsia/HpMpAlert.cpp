@@ -11,8 +11,12 @@ constexpr DWORD kClientSocketPtr = 0x00BE7914;
 constexpr DWORD kProcessPacketAddr = 0x004965F1;
 constexpr WORD kOpcodeSetHpMpAlert = 0x1000;
 constexpr WORD kOpcodeStorageSlotLimit = 0x1001;
+constexpr WORD kOpcodeInventorySlotLimit = 0x1002;
 constexpr unsigned char kMaxStorageSlots = 124;
 static unsigned char s_storageSlotLimit = 0;
+constexpr unsigned char kDefaultInventorySlots = 96;
+constexpr unsigned char kExpandedInventorySlots = 120;
+static unsigned char s_inventorySlotLimit = kDefaultInventorySlots;
 
 #ifdef _M_IX86
 constexpr DWORD kStoragePriceInstruction = 0x0046C59B;        // mov edi, 4000
@@ -94,6 +98,31 @@ static void ApplyStorageSlotLimit(unsigned char limit) {
     }
     FlushInstructionCache(GetCurrentProcess(), nullptr, 0);
     s_storageSlotLimit = limit;
+}
+
+// The host sends this before SET_FIELD, including when returning to four groups.
+static void ApplyInventorySlotLimit(unsigned char limit) {
+    if (limit == s_inventorySlotLimit || (limit != kDefaultInventorySlots && limit != kExpandedInventorySlots)) {
+        return;
+    }
+    const int extraWidth = limit == kExpandedInventorySlots ? 149 : 0;
+    Memory::WriteInt(0x0081C4CE, 428 + extraWidth); // CUIItem constructor: width and close button
+    Memory::WriteInt(0x0081E579, 428 + extraWidth); // Toggle
+    Memory::WriteInt(0x0081CF04, 495 + extraWidth); // BtCashshop
+    Memory::WriteByte(0x0081DBD1, limit + 1);      // exclusive hit-test bound
+    constexpr DWORD limits[] = {
+        0x0081DF76, 0x0081E024, 0x0081D348,             // locked slots and OnTabChanged
+        0x004B1630, 0x004B1658, 0x004B1680, 0x004B16A5, // EnableExButton
+        0x0046C2DF, 0x00470916, 0x0047AA71, 0x004BA58E, // purchases and responses
+        0x004B1353, 0x008F1B9A                          // button and commodity tooltips
+    };
+    for (DWORD address : limits) {
+        Memory::WriteByte(address, limit);
+    }
+    Memory::WriteByte(0x0046C411, limit - 4); // job advancement warnings
+    Memory::WriteByte(0x0046C4C7, limit - 8);
+    FlushInstructionCache(GetCurrentProcess(), nullptr, 0);
+    s_inventorySlotLimit = limit;
 }
 
 struct COutPacket {
@@ -208,7 +237,14 @@ static ProcessPacket_t s_ProcessPacket = reinterpret_cast<ProcessPacket_t>(kProc
 static void __fastcall ProcessPacket_Hook(void* pThis, void* edx, CInPacket* packet) {
     if (packet->Data != nullptr && packet->Size >= 6) {
         const auto* data = static_cast<const unsigned char*>(packet->Data);
-        if (*reinterpret_cast<const WORD*>(data + 4) == kOpcodeStorageSlotLimit) {
+        const WORD opcode = *reinterpret_cast<const WORD*>(data + 4);
+        if (opcode == kOpcodeInventorySlotLimit) {
+            if (packet->Size == 7) {
+                ApplyInventorySlotLimit(data[6]);
+            }
+            return;
+        }
+        if (opcode == kOpcodeStorageSlotLimit) {
             if (packet->Size >= 7) {
                 ApplyStorageSlotLimit(data[6]);
             }
@@ -219,11 +255,15 @@ static void __fastcall ProcessPacket_Hook(void* pThis, void* edx, CInPacket* pac
     s_ProcessPacket(pThis, edx, packet);
 }
 } // namespace
+bool IsInventory120Enabled() {
+    return s_inventorySlotLimit == kExpandedInventorySlots;
+}
 void HookSaveGlobal(bool enable) {
     Memory::SetHook(enable, reinterpret_cast<void**>(&s_SaveGlobal), SaveGlobal_Hook);
 }
 void HookHpMpAlertRecv(bool enable) {
     ApplyStorageSlotLimit(48);
+    ApplyInventorySlotLimit(kDefaultInventorySlots);
     // Validate successful responses against the supported ceiling, not a lowered
     // purchase limit. The original new-count > old-count check stays intact.
     Memory::WriteByte(0x0047AB5D, enable ? kMaxStorageSlots : 48);

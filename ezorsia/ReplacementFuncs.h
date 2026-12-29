@@ -1,5 +1,6 @@
 #pragma once
 #include "AutoTypes.h"
+#include "HpMpAlert.h"
 #include <string>
 #include <unordered_map>
 #include <cstring>
@@ -2773,6 +2774,9 @@ bool Hook_StringPool__GetString(bool bEnable)	//hook stringpool modification //t
 		// 2. Resource-path overrides -- hit returns directly
 		switch (nIdx)
 		{
+			case 4498: // UI/UIWindow.img/Item/FullBackgrnd
+				if (IsInventory120Enabled()) { return set_result("UI/Inventory.img/FullBackgrnd"); }
+				break;
 			case 1307:	//1307_UI_LOGINIMG_COMMON_FRAME = 51Bh
 				if (EzorsiaV2WzIncluded && !ownLoginFrame) {
 					const char* frame = nullptr;

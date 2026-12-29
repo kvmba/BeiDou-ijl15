@@ -20,6 +20,24 @@ void AssertLimit(unsigned char limit) {
     }
 }
 
+void AssertInventoryLimit(unsigned char limit) {
+    assert(IsInventory120Enabled() == (limit == 120));
+    for (DWORD address : {0x0081DF76, 0x0081E024, 0x0081D348, 0x004B1630, 0x004B1658,
+                          0x004B1680, 0x004B16A5, 0x0046C2DF, 0x00470916, 0x0047AA71,
+                          0x004BA58E, 0x004B1353, 0x008F1B9A}) {
+        assert(patches.at(address) == limit);
+    }
+    assert(patches.at(0x0081DBD1) == limit + 1);
+    assert(patches.at(0x0046C411) == limit - 4);
+    assert(patches.at(0x0046C4C7) == limit - 8);
+    for (DWORD address : {0x0081C4CE, 0x0081E579, 0x0081CF04}) {
+        unsigned int value = 0;
+        for (DWORD i = 0; i < 4; ++i) value |= static_cast<unsigned int>(patches.at(address + i)) << (8 * i);
+        const unsigned int original = address == 0x0081CF04 ? 495 : 428;
+        assert(value == original + (limit == 120 ? 149 : 0));
+    }
+}
+
 int PriceFromHook(int currentSlots) {
     constexpr size_t trunkCountIndex = 0x48C / sizeof(int);
     int shop[trunkCountIndex + 1]{};
@@ -91,8 +109,9 @@ void Memory::WriteByteArray(DWORD address, unsigned char* values, int count) {
     }
 }
 
-void Memory::WriteInt(DWORD, unsigned int) {
-    assert(false && "Storage configuration must not write HP/MP status-bar fields");
+void Memory::WriteInt(DWORD address, unsigned int value) {
+    assert(address == 0x0081C4CE || address == 0x0081E579 || address == 0x0081CF04);
+    for (DWORD i = 0; i < 4; ++i) WriteByte(address + i, static_cast<unsigned char>(value >> (8 * i)));
 }
 
 bool Memory::SetHook(bool, void**, void*) {
@@ -107,6 +126,7 @@ int main() {
     }
 
     HookHpMpAlertRecv(true);
+    assert(!IsInventory120Enabled());
     AssertLimit(48);
     assert(patches.at(0x0047AB5D) == 124);
     AssertPriceHookInstalled(0x0046C59B, &StorageExpansionPriceHook);
@@ -147,7 +167,7 @@ int main() {
     assert(writeCount == previousWrites);
 
     packet.Size = sizeof(data);
-    data[4] = 0x02; // Unrelated opcodes must still reach the original dispatcher.
+    data[4] = 0x03; // Unrelated opcodes must still reach the original dispatcher.
     ProcessPacket_Hook(nullptr, nullptr, &packet);
     assert(nativePackets == 1);
 
@@ -158,11 +178,33 @@ int main() {
     assert(nativePackets == 2);
     assert(writeCount == previousWrites);
 
+    data[4] = 0x02;
+    data[6] = 120;
+    packet.Size = 6;
+    ProcessPacket_Hook(nullptr, nullptr, &packet);
+    assert(writeCount == previousWrites);
+    packet.Size = sizeof(data);
+    for (unsigned char invalid : {0, 95, 96, 97, 119, 121, 255}) {
+        data[6] = invalid;
+        ProcessPacket_Hook(nullptr, nullptr, &packet);
+        assert(writeCount == previousWrites);
+    }
+    for (unsigned char limit : {120, 96, 120}) {
+        data[6] = limit;
+        ProcessPacket_Hook(nullptr, nullptr, &packet);
+        AssertInventoryLimit(limit);
+        AssertLimit(124);
+        const auto writes = writeCount;
+        ProcessPacket_Hook(nullptr, nullptr, &packet);
+        assert(writeCount == writes);
+        assert(nativePackets == 2);
+    }
     HookHpMpAlertRecv(false);
+    AssertInventoryLimit(96);
     AssertLimit(48);
     assert(patches.at(0x0047AB5D) == 48);
     AssertPriceInstructionRestored(0x0046C59B, 0xBF);
     AssertPriceInstructionRestored(0x004B143F, 0x68);
-    std::cout << "Storage expansion client checks passed\n";
+    std::cout << "Inventory and storage expansion client checks passed\n";
     return 0;
 }
