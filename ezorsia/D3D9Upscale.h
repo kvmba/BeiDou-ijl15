@@ -269,7 +269,7 @@ static HRESULT RenderQuad(IDirect3DDevice9* dev, IDirect3DTexture9* tex, UINT te
     // c0 = texel size of the input (1/srcW, 1/srcH)
     // c1 = scale (dstW/srcW, dstH/srcH)
     if (g_shader) {
-        float texel[2] = { 1.0f / (float)srcW, 1.0f / (float)srcH };
+        float texel[4] = { 1.0f / (float)srcW, 1.0f / (float)srcH, 0.0f, 0.0f };
         float scale[4] = { (float)w / (float)srcW, (float)h / (float)srcH, 0.0f, 0.0f };
         dev->SetPixelShaderConstantF(0, texel, 1);
         dev->SetPixelShaderConstantF(1, scale, 1);
