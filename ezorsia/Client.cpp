@@ -5,8 +5,6 @@
 #include "FixIme.h"
 #include "FixBuddy.h"
 
-#include "MapleClientCollectionTypes/ZXString.h"
-
 int Client::m_nGameHeight = 720; // 游戏窗口高度
 int Client::m_nGameWidth = 1280; // 游戏窗口宽度
 double Client::windowScale = 1.0; // 窗口启动缩放倍率
@@ -23,13 +21,11 @@ bool Client::useTubi = false; // 使用Tubi功能
 bool Client::bigLoginFrame = false; // 大型登录框
 bool Client::SwitchChinese = false; // 切换中文模式
 int Client::speedMovementCap = 140; // 移动速度上限
-bool Client::noPassword = false; // 无密码模式
-bool Client::debug = false; // 调试模式
 bool Client::climbSpeedAuto = false; // 自动攀爬速度
 float Client::climbSpeed = 1.0; // 攀爬速度
 unsigned char Client::imeType = 1; // 输入法类型
 bool Client::imeFollow = true; // 输入法候选框跟随输入框
-std::string Client::ServerIP_AddressFromINI = "127.0.0.1"; // 服务器IP地址
+char Client::serverAddress[16] = "127.0.0.1";
 int Client::serverIP_Port = 8484; // 服务器端口
 bool Client::talkRepeat = false; // 重复说话
 int Client::talkTime = 2000; // 说话间隔时间
@@ -133,12 +129,9 @@ void Client::UpdateGameStartup() {
 	Memory::WriteByte(0x0049CFE8 + 1, 0x01);//likely requires affecting WINAPI CreateProcess, which requires a launcher		//because a packed client cannot be directly edited for these offsets
 	Memory::WriteByte(0x0049D398 + 1, 0x01);//remove elevation requests	//still not working unfortunately
 
-	Memory::FillBytes(0x00AFE084, 0x00, 48);//清除客户端中的服务器IP地址（3份 × 16字节）
-	//原代码用0x2E(46)字节，但3份IP需要48字节，已修正
-	const char* serverIP_Address = Client::ServerIP_AddressFromINI.c_str();
-	Memory::WriteString(0x00AFE084, serverIP_Address);//write the user-set IP address
-	Memory::WriteString(0x00AFE084 + 16, serverIP_Address);//write the user-set IP address
-	Memory::WriteString(0x00AFE084 + 32, serverIP_Address);//write the user-set IP address
+	for (int i = 0; i < 3; ++i)
+		Memory::WriteByteArray(dwRemoteAddress + i * sizeof(serverAddress),
+			reinterpret_cast<unsigned char*>(serverAddress), sizeof(serverAddress));
 	Memory::WriteInt(0x007519C1 + 1, serverIP_Port);//登录端口
 
 	//optional non-resolution related stuff
@@ -506,7 +499,6 @@ void Client::UpdateResolution() {
 	Memory::WriteInt(0x008C06A4 + 1, (m_nGameWidth / 2) - 158);//???related to status bar
 
 	Memory::WriteInt(0x00BE273C, 128);//??
-	Memory::WriteByte(0x00A5FC2B, 0x05);//??
 	//Memory::WriteByte(0x008D1790 + 2, 0x01); //related to quickslots area presence		 originally 1U but changed because unsigned int crashes it after char select
 	Memory::WriteByte(0x0089B636 + 2, 0x01); //related to exp gain/item pick up msg, seems to affect msg height ! originally 1U but changed because unsigned int crashes it after char select
 	Memory::WriteByte(0x00592A06 + 1, 0x01);//???likely related to mouse pos
@@ -920,7 +912,8 @@ void Client::LongQuickSlot() {
 
 	// CODECAVES CLIENT EDITS ---- 
 	Memory::CodeCave(CompareValidateFuncKeyMappedInfo_cave, 0x8DD8B8, 5);
-	Memory::CodeCave(sub_9FA0CB_cave, 0x9FA0DB, 5);
+	// 保留原生单例检查，只替换首次分配的 push 44h / mov ecx, ...。
+	Memory::CodeCave(PrepareQuickslotAllocation, 0x009FA0DF, 7);
 	Memory::CodeCave(sDefaultQuickslotKeyMap_cave, 0x72B7BC, 5);
 	Memory::CodeCave(DefaultQuickslotKeyMap_cave, 0x72B8E6, 5);
 	Memory::CodeCave(Restore_Array_Expanded, 0x008CFDFD, 6); //restores the skill array to 0s
@@ -970,14 +963,28 @@ void Client::FixChatPosHook() {
 	Memory::CodeCave(chatTextPos, 0x008DD06F, 6);
 }
 
-void Client::NoPassword() {
-	if (noPassword && debug)
-	{
-		Memory::WriteInt(0x00620F2F + 2, 0);
+static bool CanRestoreFieldFocus(const DWORD* manager) {
+	const DWORD exclusiveCount = manager[0x74 / 4];
+	const DWORD activeWindow = manager[0x80 / 4];
+	const DWORD focus = manager[0x88 / 4];
+	return !exclusiveCount && !activeWindow && !focus;
+}
+
+// 0x006CD6BA 创建的 2×2 常驻消息窗口没有按键处理，不能成为活动窗口。
+static int __fastcall OnNoticeActivate(void*, void*, int activate) {
+	if (!activate) return 1;
+
+	// 关闭弹窗时若选中了该窗口，由 CWndMan 自己激活场景并恢复键盘采集。
+	auto* manager = *reinterpret_cast<DWORD**>(0x00BEC20C);
+	if (CanRestoreFieldFocus(manager)) {
+		using SetActiveWnd = void(__thiscall*)(void*, void*);
+		reinterpret_cast<SetActiveWnd>(0x009E337E)(manager, manager);
 	}
+	return 0;
 }
 
 void Client::MoreHook() {
+	Memory::WriteInt(0x00AFC988, reinterpret_cast<DWORD>(&OnNoticeActivate));
 	Memory::WriteInt(0x009A3D81, 480);
 	Memory::WriteByte(0x008EC4A7 + 1, 0x23);//装备属性页面的职业需求偏移战士
 	Memory::WriteByte(0x008EC53C + 1, 0x4D);//魔法师
@@ -1032,8 +1039,6 @@ void Client::WorldMap()
 	Memory::CodeCave(wordMapUIcc, 0x009EB594, 13);
 }
 
-#include "detours.h"
-
 typedef void(_cdecl* pfunPcCreateObject_IWzPackage)(int param1, DWORD param2, DWORD param3);
 pfunPcCreateObject_IWzPackage g_PcCreateObject_IWzPackage = nullptr;
 
@@ -1059,93 +1064,5 @@ void Client::RefreshRate()
 	//屏幕刷新率大于60客户端无法启动
 
 	g_PcCreateObject_IWzPackage = (pfunPcCreateObject_IWzPackage)0x009FB0E9;
-	DetourTransactionBegin();
-	DetourUpdateThread(GetCurrentThread());
-	DetourAttach((LPVOID*)&g_PcCreateObject_IWzPackage, HookPcCreateObject_IWzPackage);
-	DetourTransactionCommit(); 
-}
-  
-typedef unsigned int (__fastcall *pfunSendDeleteCharPacket)(void* This, int _);
-pfunSendDeleteCharPacket g_SendDeleteCharPacket = (pfunSendDeleteCharPacket)0x005F7C4A;
-unsigned int __fastcall SendDeleteCharPacket(unsigned char* This, int _)
-{  
-	unsigned char* teax = (unsigned char*)(((*(DWORD*)(This + 0x190)) * 0x2AC) + *(DWORD*)(This + 0x194));
-	int param2 = *(DWORD*)(teax + 0x3D);
-
-	typedef int(__cdecl* pfunCRole_decode2)(int, int);
-	pfunCRole_decode2 CRole_decode2 = (pfunCRole_decode2)0x004746DD;
-
-	int  msgid = 0;
-
-	int iret = CRole_decode2(((int)teax) + 0x39, param2);
-	if (iret == 1 || iret == 2)
-	{  
-		msgid = ((DWORD*)(This + 0x19C)[*(DWORD*)(This + 0x190)] != 0) ? 58 : 55;
-	}
-	else
-	{
-		msgid = ((DWORD*)(This + 0x19C)[*(DWORD*)(This + 0x190)] != 0) ? 57 : 13;
-	}
-	 
-
-	typedef int(__cdecl* pfunCLoginUtilDlg_YesNO)(int msgid, void* p);
-	pfunCLoginUtilDlg_YesNO CLoginUtilDlg_YesNO = (pfunCLoginUtilDlg_YesNO)0x0060EB58;
-	if (CLoginUtilDlg_YesNO(msgid, This + 500))
-	{ 
-		typedef int(__fastcall* pfunCOutPacket_def1)(void* pthis, int, ULONG buffer_size);
-		pfunCOutPacket_def1 COutPacket_def1 = (pfunCOutPacket_def1)0x006EC9CE;
-
-		struct  tagCOutPacket
-		{
-			int m_max_size;
-			char* m_buffer;
-			int m_unknow;
-			int m_unknow2;
-		};
-
-		tagCOutPacket op;
-		COutPacket_def1((void*)&op, 0, 23);
-
-		typedef int(__fastcall* pfunCOutPacket_EncodeStr)(void* pthis, int, const char*);
-		pfunCOutPacket_EncodeStr COutPacket_EncodeStr = (pfunCOutPacket_EncodeStr)0x0046F3CF;
-
-		ZXString<char> str;
-		COutPacket_EncodeStr((void*)&op, 0, str);
-
-		typedef int(__fastcall* pfunCOutPacket_Encode4)(void* pthis, int, unsigned int value);
-		pfunCOutPacket_Encode4 COutPacket_Encode4 = (pfunCOutPacket_Encode4)0x004065A6;
-
-		COutPacket_Encode4((void*)&op, 0, *(DWORD*)teax);
-
-		typedef void(__fastcall* pfunCLoginSendRequest)(void* pthis, int, void* value);
-		pfunCLoginSendRequest CLoginSendRequest = (pfunCLoginSendRequest)0x005F6932;
-
-		CLoginSendRequest(This, 0, (void*)&op);
-		if (*(DWORD*)0x00BEDA4C)
-		{
-			*(DWORD*)(This + 0x100) = -1;
-
-			typedef void (__fastcall *pfunCUIAvatarSelectCharacter)(void* This, int, DWORD);
-			pfunCUIAvatarSelectCharacter CUIAvatarSelectCharacter = (pfunCUIAvatarSelectCharacter)0x0060599B;
-
-			//CUIAvatarSelectCharacter((void*)0x00BEDA4C, 0, 0x0FFFFFFFF);
-		}
-
-		typedef int* (__fastcall* pfunsub_428712)(void* This, int _, int p);
-		pfunsub_428712 sub_428712 = (pfunsub_428712)0x00428712;
-
-		sub_428712(This + 0x1CC, 0, 0);
-		sub_428712(This + 0x1D0, 0, 0);
-	}
-
-	return 0;
-}
-
-void Client::DeleteChar()
-{
-	//客户端绕过PIN删除角色 
-	DetourTransactionBegin();
-	DetourUpdateThread(GetCurrentThread());
-	DetourAttach((LPVOID*)&g_SendDeleteCharPacket, SendDeleteCharPacket);
-	DetourTransactionCommit();
+	Memory::SetHook(true, reinterpret_cast<void**>(&g_PcCreateObject_IWzPackage), HookPcCreateObject_IWzPackage);
 }

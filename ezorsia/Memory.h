@@ -1,37 +1,37 @@
 #pragma once
+#include <system_error>
 
 class Memory
 {
 public:
 	static bool SetHook(bool attach, void** ptrTarget, void* ptrDetour);
-	static void FillBytes(DWORD dwOriginAddress, unsigned char ucValue, int nCount);
-	static void ReplaceString(DWORD dwOriginAddress, const char* sContent, const char* oContent);
-	static void WriteString(DWORD dwOriginAddress, const char* sContent, const int oSize);
-	static void WriteString(DWORD dwOriginAddress, const char* sContent);
-	static void WriteByte(DWORD dwOriginAddress, unsigned char ucValue);
-	static void WriteShort(DWORD dwOriginAddress, unsigned short usValue);
-	static void WriteInt(DWORD dwOriginAddress, unsigned int dwValue);
-	static void WriteDouble(DWORD dwOriginAddress, double dwValue);
-	static void CodeCave(void* ptrCodeCave, DWORD dwOriginAddress, int nNOPCount);
-	static void WriteByteArray(DWORD dwOriginAddress, unsigned char* ucValue, const int ucValueSize);
-	static bool UseVirtuProtect;
-    static void PatchNop(DWORD dwOriginAddress, int nCount) {
-        if (nCount <= 0) return;
+	static void FillBytes(DWORD address, unsigned char value, int count);
+	static void WriteString(DWORD address, const char* text);
+	static void WriteByte(DWORD address, unsigned char value);
+	static void WriteShort(DWORD address, unsigned short value);
+	static void WriteInt(DWORD address, unsigned int value);
+	static void WriteDouble(DWORD address, double value);
+	static void CodeCave(void* target, DWORD address, int length);
+	static void WriteByteArray(DWORD address, unsigned char* bytes, int size);
+	static void PatchNop(DWORD address, int count) { FillBytes(address, 0x90, count); }
 
-        // 根据需要设置内存保护
-        DWORD oldProtect;
-        if (UseVirtuProtect) {
-            VirtualProtect((LPVOID)dwOriginAddress, nCount, PAGE_EXECUTE_READWRITE, &oldProtect);
-        }
-
-        // 填充NOP指令(0x90)
-        memset((void*)dwOriginAddress, 0x90, nCount);
-
-        // 恢复内存保护
-        if (UseVirtuProtect) {
-            DWORD temp;
-            VirtualProtect((LPVOID)dwOriginAddress, nCount, oldProtect, &temp);
-        }
-    }
+	// Objects may share a vtable. Never save our callback as its own original
+	// or route a different implementation through the first one's callback.
+	template<typename Method>
+	static bool HookSharedMethod(void* object, int index, Method& original, Method hook) {
+		DWORD& slot = (*static_cast<DWORD**>(object))[index];
+		auto current = reinterpret_cast<Method>(slot);
+		if (current == hook) return true;
+		if (original && original != current) return false;
+		original = current;
+		try {
+			WriteInt(reinterpret_cast<DWORD>(&slot), reinterpret_cast<DWORD>(hook));
+			return true;
+		}
+		catch (const std::system_error& error) {
+			// A failed optional hook must not unwind through a COM caller.
+			OutputDebugStringA(error.what());
+			return false;
+		}
+	}
 };
-

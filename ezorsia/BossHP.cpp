@@ -133,15 +133,8 @@ void BossHP::CreateToolTip(int instance)
 	_UIToolTip__CreateToolTip(instance, 0);
 }
 
-int ReadInt(const DWORD dwAddress) {
-	int nResult = -1;
-	DWORD dwOldProtect;
-	VirtualProtect((void*)dwAddress, sizeof(int), PAGE_EXECUTE_READ, &dwOldProtect);
-	nResult = *reinterpret_cast<unsigned int*>(dwAddress);
-	VirtualProtect((void*)dwAddress, sizeof(int), dwOldProtect, &dwOldProtect);
-	return nResult;
-}
-
 int BossHP::GetMiniMapWidth() {
-	return ReadInt(ReadInt(dw_TSingleton_CUIMiniMap___ms_pInstance) + 0x24); // 
+	// CField::ShowMobHpTag (0x00533705) uses zero while the mini-map is absent.
+	const auto map = *reinterpret_cast<const BYTE* const*>(dw_TSingleton_CUIMiniMap___ms_pInstance);
+	return map ? *reinterpret_cast<const int*>(map + 0x24) : 0;
 }

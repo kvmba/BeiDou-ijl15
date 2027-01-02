@@ -1,11 +1,9 @@
 ﻿// dllmain.cpp : Defines the entry point for the DLL application.
 #include "stdafx.h"
-#include "NMCO.h"
-#include "ijl15.h"
 #include "INIReader.h"
 #include "ReplacementFuncs.h"
 #include "D3D9Upscale.h"
-#include <comutil.h>
+#include <stdexcept>
 #include "BossHP.h"
 #include "HpMpAlert.h"
 #include "SelectCharMacFix.h"
@@ -15,61 +13,37 @@
 #include "CrashLog.h"
 #endif
 
-// config.ini can use IP or hostname (ServerIP_Address=...).
-// The patch expects an IPv4 dotted string; resolve hostnames to IPv4.
-// On failure, fall back to the original value.
-static std::string ResolveToIpv4String(const std::string& hostOrIp)
+// Only a canonical IPv4 address fits the client's 16-byte slots.
+static bool ResolveServerAddress(const std::string& hostOrIp)
 {
-	if (hostOrIp.empty()) return hostOrIp;
-
-	IN_ADDR parsedAddr{};
-	if (InetPtonA(AF_INET, hostOrIp.c_str(), &parsedAddr) == 1) {
-		return hostOrIp;
-	}
-
-	WSADATA wsaData{};
-	if (WSAStartup(MAKEWORD(2, 2), &wsaData) != 0) {
-		return hostOrIp;
-	}
-
-	addrinfo hints{};
-	hints.ai_family = AF_INET;
-	hints.ai_socktype = SOCK_STREAM;
-	hints.ai_protocol = IPPROTO_TCP;
-
-	addrinfo* result = nullptr;
-	const int gaiRc = getaddrinfo(hostOrIp.c_str(), nullptr, &hints, &result);
-	if (gaiRc != 0 || result == nullptr) {
+	if (hostOrIp.empty()) return false;
+	IN_ADDR address{};
+	if (InetPtonA(AF_INET, hostOrIp.c_str(), &address) != 1) {
+		WSADATA wsa{};
+		if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) return false;
+		addrinfo hints{};
+		hints.ai_family = AF_INET;
+		hints.ai_socktype = SOCK_STREAM;
+		addrinfo* result = nullptr;
+		const bool resolved = getaddrinfo(hostOrIp.c_str(), nullptr, &hints, &result) == 0 && result;
+		if (resolved) {
+			address = reinterpret_cast<sockaddr_in*>(result->ai_addr)->sin_addr;
+			freeaddrinfo(result);
+		}
 		WSACleanup();
-		return hostOrIp;
+		if (!resolved) return false;
 	}
-
-	char ipBuf[INET_ADDRSTRLEN]{};
-	const auto* ipv4 = reinterpret_cast<const sockaddr_in*>(result->ai_addr);
-	const PCSTR ipStr = InetNtopA(AF_INET, const_cast<IN_ADDR*>(&ipv4->sin_addr), ipBuf, sizeof(ipBuf));
-
-	freeaddrinfo(result);
-	WSACleanup();
-
-	if (ipStr == nullptr) {
-		return hostOrIp;
-	}
-
-	return std::string(ipStr);
+	memset(Client::serverAddress, 0, sizeof(Client::serverAddress));
+	return InetNtopA(AF_INET, &address, Client::serverAddress, sizeof(Client::serverAddress)) != nullptr;
 }
 
-void CreateConsole() {
-	AllocConsole();
-	FILE* stream;
-	freopen_s(&stream, "CONOUT$", "w", stdout); //CONOUT$
-}
+// GMS083 calls WinMain after the EXE's CRT initializers and before creating its window.
+using GameMainFn = int(WINAPI*)(HINSTANCE, HINSTANCE, LPSTR, int);
+static auto GameMain = reinterpret_cast<GameMainFn>(0x009F19F2);
 
-BOOL APIENTRY DllMain(HMODULE hModule, DWORD  ul_reason_for_call, LPVOID lpReserved)
+static int WINAPI RunClient(HINSTANCE instance, HINSTANCE previous, LPSTR commandLine, int show)
 {
-	switch (ul_reason_for_call) {
-	case DLL_PROCESS_ATTACH:
-	{
-		//CreateConsole();	//console for devs, use this to log stuff if you want
+	try {
 		INIReader reader("config.ini");
 		if (reader.ParseError() == 0) {
 			Client::m_nGameWidth = reader.GetInteger("general", "width", 1280);
@@ -79,7 +53,6 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD  ul_reason_for_call, LPVOID lpReser
 			Client::CustomLoginFrame = reader.GetBoolean("general", "CustomLoginFrame", true);
 			Client::WindowedMode = reader.GetBoolean("general", "WindowedMode", true);
 			Client::RemoveLogos = reader.GetBoolean("general", "RemoveLogos", true);
-			Memory::UseVirtuProtect = reader.GetBoolean("general", "UseVirtuProtect", true);
 			Client::setDamageCap = reader.GetReal("optional", "setDamageCap", 199999);
 			Client::setMAtkCap = reader.GetReal("optional", "setMAtkCap", 1999);
 			Client::setAccCap = reader.GetReal("optional", "setAccCap", 999);
@@ -90,14 +63,13 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD  ul_reason_for_call, LPVOID lpReser
 			Client::SwitchChinese = reader.GetBoolean("general", "SwitchChinese", false);
 			Client::speedMovementCap = reader.GetInteger("optional", "speedMovementCap", 140);
 			Client::jumpCap = reader.GetInteger("optional", "jumpCap", 123);
-			Client::debug = reader.GetBoolean("debug", "debug", false);
-			Client::noPassword = reader.GetBoolean("debug", "noPassword", false);
 			Client::imeType = reader.GetInteger("general", "imeType", 1);
 			Client::imeFollow = reader.GetBoolean("general", "imeFollow", true);
 			ownLoginFrame = reader.GetBoolean("optional", "ownLoginFrame", false);
 			ownCashShopFrame = reader.GetBoolean("optional", "ownCashShopFrame", false);
 			EzorsiaV2WzIncluded = reader.GetBoolean("general", "EzorsiaV2WzIncluded", true);
-			Client::ServerIP_AddressFromINI = ResolveToIpv4String(reader.Get("general", "ServerIP_Address", "127.0.0.1"));
+			if (!ResolveServerAddress(reader.Get("general", "ServerIP_Address", "127.0.0.1")))
+				throw std::runtime_error("Cannot resolve ServerIP_Address in config.ini to IPv4.");
 			Client::serverIP_Port = reader.GetInteger("general", "serverIP_Port", 8484);
 			Client::climbSpeedAuto = reader.GetBoolean("optional", "climbSpeedAuto", false);
 			Client::climbSpeed = reader.GetFloat("optional", "climbSpeed", 1.0);
@@ -108,7 +80,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD  ul_reason_for_call, LPVOID lpReser
 
 		Hook_CreateMutexA(true); //multiclient //ty darter, angel, and alias!
 		HookCreateWindowExA(true); //default ezorsia
-		HookDirectInput8CreateEx(true); //scale DirectInput8 mouse deltas to the enlarged window
+		HookMouseState();
 		HookD3D9Upscale(true); //shader post-process upscale (sharp-bilinear-2x-prescale)
 		HookGetCursorPosEx(true); //return logical coords inside the client (login screen hit-testing)
 		HookGetModuleFileName(true); //default ezorsia
@@ -120,9 +92,7 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD  ul_reason_for_call, LPVOID lpReser
 		Hookbstr_ctor(true);
 		HookIWzFileSystem__Init(true);
 		HookIWzNameSpace__Mount(true);
-		HookCWvsApp__InitializeResMan(false); //experimental //ty to all the contributors of the ragezone release: Client load .img instead of .wz v62~v92
 		Hook_StringPool__GetString(true); //hook stringpool modification //ty !! popcorn //ty darter
-		Hook_lpfn_NextLevel(true);
 		HookSaveGlobal(true);
 		HookHpMpAlertRecv(true);
 		HookSelectCharMacFix(true);
@@ -142,21 +112,34 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD  ul_reason_for_call, LPVOID lpReser
 		Client::FixItemType();
 		Client::JumpCap();
 		Client::FixChatPosHook();
-		Client::NoPassword();
 		Client::MoreHook();
 		BossHP::Hook();
 		Client::WorldMap();
-		Client::RefreshRate(); 
-		Client::DeleteChar();
-		std::cout << "GetModuleFileName hook created" << std::endl;
-		ijl15::CreateHook(); //NMCO::CreateHook();
+		Client::RefreshRate();
+		if (!FlushInstructionCache(GetCurrentProcess(), nullptr, 0))
+			throw std::system_error(GetLastError(), std::system_category(), "FlushInstructionCache");
+	}
+	catch (const std::runtime_error& error) {
+		MessageBoxA(nullptr, error.what(), "ijl15 initialization failed", MB_OK | MB_ICONERROR);
+		return EXIT_FAILURE;
+	}
+	return GameMain(instance, previous, commandLine, show);
+}
 
-		std::cout << "NMCO hook initialized" << std::endl;
+BOOL APIENTRY DllMain(HMODULE, DWORD reason, LPVOID lpReserved)
+{
+	switch (reason) {
+	case DLL_PROCESS_ATTACH:
+		// The EXE's CRT builds the EXP table before WinMain (0x0078C897).
+		if (!Hook_lpfn_NextLevel(true)) return FALSE;
+		if (!Memory::SetHook(true, reinterpret_cast<void**>(&GameMain), RunClient)) {
+			Hook_lpfn_NextLevel(false);
+			return FALSE;
+		}
 #if defined(_DEBUG) && defined(_M_IX86)
 		CrashLog::Install();
 #endif
 		break;
-	}
 #if defined(_DEBUG) && defined(_M_IX86)
 	case DLL_THREAD_ATTACH:
 		CrashLog::ReserveThreadStack();
@@ -175,8 +158,3 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD  ul_reason_for_call, LPVOID lpReser
 	}
 	return TRUE;
 }
-
-
-
-
-

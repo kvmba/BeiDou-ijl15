@@ -13,11 +13,9 @@ public:
 	static void FixItemType();
 	static void JumpCap();
 	static void FixChatPosHook();
-	static void NoPassword();
 	static void MoreHook();
 	static void WorldMap();
 	static void RefreshRate(); 
-	static void DeleteChar();
 	static const int m_nIGCipherHash = 0XC65053F2;
 	static int m_nGameHeight;
 	static int m_nGameWidth;
@@ -34,15 +32,13 @@ public:
 	static bool useTubi;
 	static bool bigLoginFrame;
 	static bool SwitchChinese;
-	static bool debug;
-	static bool noPassword;
 	static bool climbSpeedAuto;
 	static float climbSpeed;
 	static int speedMovementCap;
 	static unsigned char imeType;
 	static bool imeFollow;
 	static DWORD jumpCap;
-	static std::string ServerIP_AddressFromINI;
+	static char serverAddress[16]; // GMS083 stores only the address, without a port.
 	static int serverIP_Port;
 	static bool talkRepeat;
 	static int talkTime;

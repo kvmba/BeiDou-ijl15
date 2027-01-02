@@ -138,9 +138,6 @@
     <ClInclude Include="MapleClientCollectionTypes\ZXString.h">
       <Filter>Header Files\MapleTypes</Filter>
     </ClInclude>
-    <ClInclude Include="ijl15.h">
-      <Filter>Header Files\innerH</Filter>
-    </ClInclude>
     <ClInclude Include="BossHP.h">
       <Filter>Header Files</Filter>
     </ClInclude>

@@ -329,16 +329,6 @@ static Microsoft::WRL::ComPtr<IDirect3DSurface9> RenderWindowFrame(IDirect3DSurf
 
 // ---- the game's D3D9 Present hook ----
 static HRESULT __stdcall HookPresent(void* This, const RECT* pSrc, const RECT* pDst, HWND hOverride, const RGNDATA* pDirty) {
-    // late-bind the DirectInput device hook
-    {
-        DWORD* pKbd = *(DWORD**)(0x00BEC33C + 8);
-        DWORD* pMse = *(DWORD**)(0x00BEC33C + 12);
-        if (pKbd != nullptr && *(DWORD*)(*(DWORD**)pKbd + 9) != (DWORD)HookDI8GetDeviceState)
-            PatchDI8GetDeviceState((void*)pKbd);
-        if (pMse != nullptr && *(DWORD*)(*(DWORD**)pMse + 9) != (DWORD)HookDI8GetDeviceState)
-            PatchDI8GetDeviceState((void*)pMse);
-    }
-
     if (This != g_gameDev || (hOverride && hOverride != g_d3d9Window))
         return origPresent(This, pSrc, pDst, hOverride, pDirty);
 
@@ -376,49 +366,33 @@ static HRESULT __stdcall HookReset(void* This, D3DPRESENT_PARAMETERS* pParams) {
     return hr;
 }
 
-static void HookGameDevice(IDirect3DDevice9* dev) {
-    DWORD* vtbl = *(DWORD**)dev;
-    DWORD old;
-    VirtualProtect(&vtbl[16], sizeof(DWORD) * 2, PAGE_READWRITE, &old);
-    if (!origReset) origReset = (D3D9ResetFn)vtbl[16];
-    if (!origPresent) origPresent = (D3D9PresentFn)vtbl[17];
-    vtbl[16] = (DWORD)HookReset;
-    vtbl[17] = (DWORD)HookPresent;
-    VirtualProtect(&vtbl[16], sizeof(DWORD) * 2, old, &old);
-    if (!g_gameDev) g_gameDev = dev;
-}
-
 static HRESULT __stdcall HookCreateDevice(void* This, UINT Adapter, D3DDEVTYPE DeviceType, HWND hFocusWindow, DWORD BehaviorFlags, D3DPRESENT_PARAMETERS* pParams, IDirect3DDevice9** ppDevice) {
     HRESULT hr = origCreateDevice(This, Adapter, DeviceType, hFocusWindow, BehaviorFlags, pParams, ppDevice);
-    if (SUCCEEDED(hr) && ppDevice != nullptr && *ppDevice != nullptr) {
-        if (!g_d3d9Window) g_d3d9Window = hFocusWindow;
-        HookGameDevice(*ppDevice);
-        if (g_gameDev == *ppDevice)
-            g_gameDev->CreatePixelShader((const DWORD*)g_ps20_main, &g_shader);
+    if (SUCCEEDED(hr) && ppDevice && *ppDevice && !g_gameDev &&
+        Memory::HookSharedMethod(*ppDevice, 16, origReset, HookReset) &&
+        Memory::HookSharedMethod(*ppDevice, 17, origPresent, HookPresent)) {
+        g_d3d9Window = hFocusWindow;
+        g_gameDev = *ppDevice;
+        g_gameDev->CreatePixelShader((const DWORD*)g_ps20_main, &g_shader);
     }
     return hr;
-}
-
-static void PatchCreateDevice(IDirect3D9* d3d9) {
-    DWORD* vtbl = *(DWORD**)d3d9;
-    DWORD old;
-    VirtualProtect(&vtbl[16], sizeof(DWORD), PAGE_READWRITE, &old);
-    origCreateDevice = (D3D9CreateDeviceFn)vtbl[16];
-    vtbl[16] = (DWORD)HookCreateDevice;
-    VirtualProtect(&vtbl[16], sizeof(DWORD), old, &old);
 }
 
 static IDirect3D9* __stdcall HookDirect3DCreate9(UINT SDKVersion) {
     IDirect3D9* d3d9 = origDirect3DCreate9(SDKVersion);
     if (d3d9 != nullptr)
-        PatchCreateDevice(d3d9);
+        Memory::HookSharedMethod(d3d9, 16, origCreateDevice, HookCreateDevice);
     return d3d9;
 }
 
 inline void HookD3D9Upscale(bool bEnable) {
     if (!bEnable) return;
-    origDirect3DCreate9 = (D3D9CreateFn)GetProcAddress(LoadLibraryA("d3d9.dll"), "Direct3DCreate9");
-    if (!origDirect3DCreate9) return;
-    if (Memory::SetHook(true, (void**)&origDirect3DCreate9, (void*)HookDirect3DCreate9))
-        Memory::SetHook(true, (void**)&origSaveFullScreenToJpg, (void*)RequestScreenshot);
+    HMODULE module = LoadLibraryA("d3d9.dll");
+    if (!module) return;
+    origDirect3DCreate9 = (D3D9CreateFn)GetProcAddress(module, "Direct3DCreate9");
+    if (!origDirect3DCreate9 || !Memory::SetHook(true, (void**)&origDirect3DCreate9, (void*)HookDirect3DCreate9)) {
+        FreeLibrary(module);
+        return;
+    }
+    Memory::SetHook(true, (void**)&origSaveFullScreenToJpg, (void*)RequestScreenshot);
 }

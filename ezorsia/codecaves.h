@@ -1164,29 +1164,13 @@ _declspec(naked) void CompareValidateFuncKeyMappedInfo_cave()
 	}
 }
 
-DWORD sub_9FA0CB_cave_retn_1 = 0x9FA0E1;
-_declspec(naked) void sub_9FA0CB_cave()
+const DWORD quickslotAllocCall = 0x009FA0E6;
+__declspec(naked) void PrepareQuickslotAllocation()
 {
-	_asm {
-		test eax, eax;
-		jne label;
-		push 0xD4;
-		pushad;
-		popad;
-		// -> ZAllocEx<ZAllocAnonSelector>::Alloc(ZAllocEx<ZAllocAnonSelector>::_s_alloc, 0x44u);
-		//push 0x9FA0E1;
-		//ret;
-		jmp sub_9FA0CB_cave_retn_1
-			label :
-		push 0x138;
-		push 0x0;
-		push eax;
-		pushad;
-		popad;
-		// -> memset(this + 0xD20, 0, 0x60u);
-		//push 0x8DD8BD;
-		//ret;
-		jmp CompareValidate_Retn
+	__asm {
+		push 0D4h // vtable + two sets of 26 DWORDs
+		mov ecx, 00BF0B00h
+		jmp dword ptr [quickslotAllocCall]
 	}
 }
 //DWORD sDefaultQuickslotKeyMap_cave_retn = 0x72B7C2;
@@ -1390,9 +1374,9 @@ __declspec(naked) void chatTextPos()
 {
 	__asm {
 		add eax, [edi + 0CFCh]
-		cmp[edi + 0D00h], 3
+		cmp dword ptr [edi + 0D00h], 3
 		jz label_type3
-		cmp[edi + 0D00h], 2
+		cmp dword ptr [edi + 0D00h], 2
 		jz label_type2
 
 		                // ״̬1 ����

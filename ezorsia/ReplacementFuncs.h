@@ -5,6 +5,7 @@
 #include <unordered_map>
 #include <cstring>
 #include <mutex>
+#include <dinput.h>
 #include "FixFollow.h"
 
 static bool ownLoginFrame;
@@ -51,6 +52,13 @@ bool HookGetModuleFileName(bool bEnable) {
 static HWND g_mainWindow = nullptr;
 static WNDPROC g_origMainWndProc = nullptr;
 static int g_cursorBump = 0; // extra ShowCursor(TRUE)s we added over the game's own hiding
+
+static void RestoreCursorCount() {
+	while (g_cursorBump > 0) {
+		ShowCursor(FALSE);
+		--g_cursorBump;
+	}
+}
 
 // Constrain a WM_SIZING rect so the window's client area keeps the render aspect ratio.
 static void ApplyAspectLock(HWND hwnd, RECT* rc, int edge) {
@@ -183,23 +191,24 @@ static LRESULT CALLBACK WindowScaleProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
 			return TRUE;
 		break; // not ours -> pass through to the game's window procedure
 	}
+	case WM_NCDESTROY:
+		RestoreCursorCount();
+		break;
 	case WM_SETCURSOR: {
 		UINT hit = LOWORD(lParam);
 		if (hit == HTCLIENT) {
 			// over the client the game hides the OS cursor and draws its own
 			// in-game cursor; undo only the visibility we added
-			while (g_cursorBump > 0) {
-				ShowCursor(FALSE);
-				g_cursorBump--;
-			}
+			RestoreCursorCount();
 			break; // let the game handle the client cursor
 		}
 		// non-client area (title bar, resize borders, buttons): the OS cursor
 		// must be visible with the right shape
-		// SNAP DISABLED (was landing at the wrong place); to be replaced after
-		// the game's real cursor logic is analyzed in IDA
-		while (ShowCursor(TRUE) < 0)
-			g_cursorBump++;
+		if (!g_cursorBump) {
+			do {
+				++g_cursorBump;
+			} while (ShowCursor(TRUE) < 0);
+		}
 		LPCSTR cur = (LPCSTR)IDC_ARROW;
 		switch (hit) {
 		case HTLEFT: case HTRIGHT: cur = (LPCSTR)IDC_SIZEWE; break;
@@ -224,7 +233,7 @@ static LRESULT CALLBACK WindowScaleProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
 }
 
 inline void HookCreateWindowExA(bool bEnable) {
-	static auto create_window_ex_a = decltype(&CreateWindowExA)(GetProcAddress(LoadLibraryA("USER32"), "CreateWindowExA"));
+	static auto create_window_ex_a = &CreateWindowExA;
 	static const decltype(&CreateWindowExA) hook = [](DWORD dwExStyle, LPCSTR lpClassName, LPCSTR lpWindowName, DWORD dwStyle, int x, int y, int nWidth, int nHeight, HWND hWndParent, HMENU hMenu, HINSTANCE hInstance, LPVOID lpParam) -> HWND {
 		dwStyle |= WS_MINIMIZEBOX; // enable minimize button
 
@@ -265,7 +274,7 @@ inline void HookCreateWindowExA(bool bEnable) {
 // must be scaled, otherwise clicks/hover land offset (worse toward the
 // right). Return logical coordinates while the cursor is inside the client.
 typedef BOOL(__stdcall* GetCursorPos_t)(LPPOINT);
-static GetCursorPos_t origGetCursorPos = nullptr;
+static GetCursorPos_t origGetCursorPos = &GetCursorPos;
 static BOOL __stdcall HookGetCursorPos(LPPOINT lpPoint) {
 	if (!origGetCursorPos(lpPoint))
 		return FALSE;
@@ -291,113 +300,42 @@ static BOOL __stdcall HookGetCursorPos(LPPOINT lpPoint) {
 }
 inline void HookGetCursorPosEx(bool bEnable) {
 	if (!bEnable) return;
-	origGetCursorPos = (GetCursorPos_t)GetProcAddress(LoadLibraryA("user32.dll"), "GetCursorPos");
-	if (!origGetCursorPos) return;
 	Memory::SetHook(true, (void**)&origGetCursorPos, (void*)HookGetCursorPos);
 }
 
 // ---- DirectInput8 mouse delta scaling -------------------------------------
-// The game reads the mouse as DirectInput8 deltas (GetDeviceState, DIMOUSESTATE2)
-// and accumulates them into a cursor position clamped to the render resolution.
-// When the window is enlarged, scale the deltas so the in-game cursor reaches
-// the full stretched window.
-typedef HRESULT(__stdcall* DI8CreateDevice_t)(void* This, const void* rguid, void** ppDevice, void* punkOuter);
-typedef HRESULT(__stdcall* DI8GetDeviceState_t)(void* This, unsigned int cbData, void* lpvData);
+static HRESULT __stdcall ReadMouseState(const int* input, DIMOUSESTATE2* state) {
+	// GMS083 checks the mouse at CInputSystem + 0x0C before this call.
+	auto mouse = reinterpret_cast<IDirectInputDevice8A*>(input[3]);
+	HRESULT hr = mouse->GetDeviceState(sizeof(*state), state);
+	RECT rc;
+	if (FAILED(hr) || !g_mainWindow || !GetClientRect(g_mainWindow, &rc)) return hr;
 
-static DI8CreateDevice_t origDI8CreateDevice = nullptr;
-static DI8GetDeviceState_t origDI8GetDeviceState = nullptr;
+	const int w = Client::m_nGameWidth, h = Client::m_nGameHeight;
+	if (rc.right <= 0 || rc.bottom <= 0 || (rc.right == w && rc.bottom == h)) return hr;
+	POINT pt;
+	if (!origGetCursorPos(&pt) || !ScreenToClient(g_mainWindow, &pt)) return hr;
 
-static int g_diDiag = 0;
-static HRESULT __stdcall HookDI8GetDeviceState(void* This, unsigned int cbData, void* lpvData) {
-	HRESULT hr = origDI8GetDeviceState(This, cbData, lpvData);
-	if (SUCCEEDED(hr) && cbData == 20 && lpvData != nullptr) { // DIMOUSESTATE2 = 20 bytes (lX,lY,lZ,rgbButtons[8])
-		LONG* lXY = (LONG*)lpvData;
-		int renderW = Client::m_nGameWidth;
-		int renderH = Client::m_nGameHeight;
-		int winW = renderW, winH = renderH;
-		if (g_mainWindow != nullptr) {
-			RECT rc;
-			if (GetClientRect(g_mainWindow, &rc)) {
-				winW = rc.right - rc.left;
-				winH = rc.bottom - rc.top;
-			}
-		}
-		// Converge the game's cursor onto the OS cursor's scaled position:
-		// the game multiplies every delta by (sensitivity+5)/10 itself, so feed
-		// exactly the difference to the desired position, compensated. The game
-		// cursor position (CInputSystem at 0xBEC33C: x=[590] y=[591]) is read
-		// directly, so alignment holds regardless of sensitivity, clamping,
-		// window size, or entering/leaving the window.
-		if (winW > 0 && winH > 0 && (winW != renderW || winH != renderH) && g_mainWindow != nullptr) {
-			POINT pt;
-			if (origGetCursorPos(&pt)) {
-				ScreenToClient(g_mainWindow, &pt);
-				LONG sx = (LONG)((LONGLONG)pt.x * renderW / winW);
-				LONG sy = (LONG)((LONGLONG)pt.y * renderH / winH);
-				DWORD* pInput = *(DWORD**)0x00BEC33C; // CInputSystem instance
-				if (pInput != nullptr) {
-					LONG curX = *(LONG*)((BYTE*)pInput + 590 * 4);
-					LONG curY = *(LONG*)((BYTE*)pInput + 591 * 4);
-					int sens = *(int*)((BYTE*)pInput + 604 * 4);
-					int mult = sens + 5;
-					if (mult <= 0) mult = 10;
-					lXY[0] = (sx - curX) * 10 / mult;
-					lXY[1] = (sy - curY) * 10 / mult;
-					// limit the per-frame step in case of a garbage read
-					if (lXY[0] > 100) lXY[0] = 100; else if (lXY[0] < -100) lXY[0] = -100;
-					if (lXY[1] > 100) lXY[1] = 100; else if (lXY[1] < -100) lXY[1] = -100;
-				}
-			}
-		}
-	}
+	// The client adds delta * (sensitivity + 5) / 10 to its cursor at +938h/+93Ch.
+	int mult = input[0x970 / 4] + 5;
+	if (mult <= 0) mult = 10;
+	auto delta = [mult](LONG pos, int render, int window, int current) -> LONG {
+		const LONGLONG d = (LONGLONG(pos) * render / window - current) * 10 / mult;
+		return d < -100 ? -100 : d > 100 ? 100 : static_cast<LONG>(d);
+	};
+	state->lX = delta(pt.x, w, rc.right, input[0x938 / 4]);
+	state->lY = delta(pt.y, h, rc.bottom, input[0x93C / 4]);
 	return hr;
 }
 
-static void PatchDI8GetDeviceState(void* device) {
-	DWORD* vtbl = *(DWORD**)device;
-	DWORD oldProtect;
-	VirtualProtect(&vtbl[9], sizeof(DWORD), PAGE_READWRITE, &oldProtect); // IDirectInputDevice8::GetDeviceState = slot 9
-	origDI8GetDeviceState = (DI8GetDeviceState_t)vtbl[9];
-	vtbl[9] = (DWORD)HookDI8GetDeviceState;
-	VirtualProtect(&vtbl[9], sizeof(DWORD), oldProtect, &oldProtect);
-}
-
-static HRESULT __stdcall HookDI8CreateDevice(void* This, const void* rguid, void** ppDevice, void* punkOuter) {
-	HRESULT hr = origDI8CreateDevice(This, rguid, ppDevice, punkOuter);
-	if (SUCCEEDED(hr) && ppDevice != nullptr && *ppDevice != nullptr)
-		PatchDI8GetDeviceState(*ppDevice);
-	return hr;
-}
-
-static void PatchDI8CreateDevice(void* dinput) {
-	DWORD* vtbl = *(DWORD**)dinput;
-	DWORD oldProtect;
-	VirtualProtect(&vtbl[3], sizeof(DWORD), PAGE_READWRITE, &oldProtect); // IDirectInput8::CreateDevice = slot 3
-	origDI8CreateDevice = (DI8CreateDevice_t)vtbl[3];
-	vtbl[3] = (DWORD)HookDI8CreateDevice;
-	VirtualProtect(&vtbl[3], sizeof(DWORD), oldProtect, &oldProtect);
-}
-
-typedef HRESULT(__stdcall* DI8Create_t)(void* hinst, unsigned long dwVersion, const void* riidltf, void** ppvOut, void* punkOuter);
-static DI8Create_t origDirectInput8Create = nullptr;
-
-static HRESULT __stdcall HookDirectInput8Create(void* hinst, unsigned long dwVersion, const void* riidltf, void** ppvOut, void* punkOuter) {
-	HRESULT hr = origDirectInput8Create(hinst, dwVersion, riidltf, ppvOut, punkOuter);
-	if (SUCCEEDED(hr) && ppvOut != nullptr && *ppvOut != nullptr)
-		PatchDI8CreateDevice(*ppvOut);
-	return hr;
-}
-
-inline void HookDirectInput8CreateEx(bool bEnable) {
-	if (!bEnable) return;
-	origDirectInput8Create = (DI8Create_t)GetProcAddress(LoadLibraryA("dinput8"), "DirectInput8Create");
-	Memory::SetHook(true, (void**)&origDirectInput8Create, (void*)HookDirectInput8Create);
-	// also patch the game's import cell directly: guaranteed interception
-	// even if the export hook misses
-	DWORD old;
-	VirtualProtect((LPVOID)0x00AF0024, sizeof(DWORD), PAGE_READWRITE, &old);
-	*(DWORD*)0x00AF0024 = (DWORD)HookDirectInput8Create;
-	VirtualProtect((LPVOID)0x00AF0024, sizeof(DWORD), old, &old);
+inline void HookMouseState() {
+	// The state pointer is already on the stack. Replace push 14h; push edi;
+	// call [eax+24h] with push esi (CInputSystem); call ReadMouseState.
+	constexpr DWORD site = 0x0059AB2D;
+	BYTE code[] = { 0x56, 0xE8, 0, 0, 0, 0 };
+	const DWORD offset = reinterpret_cast<DWORD>(ReadMouseState) - (site + sizeof(code));
+	memcpy(code + 2, &offset, sizeof(offset));
+	Memory::WriteByteArray(site, code, sizeof(code));
 }
 
 DWORD GetFuncAddress(LPCSTR lpModule, LPCSTR lpFunc)	//ty alias!			//multiclient, not currently working, likely cannot hook early enough with nmconew.dll

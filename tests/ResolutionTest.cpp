@@ -1,12 +1,12 @@
-// x86 MSVC: cl /nologo /EHsc /O2 tests\ResolutionTest.cpp user32.lib detours\detours.lib
-// Record the GMS083 layout writes without loading a game client.
+// x86 MSVC: cl /nologo /EHsc /O2 tests\ResolutionTest.cpp user32.lib
+// Check GMS083 client patches without loading a game client.
 #include <cassert>
 #include <map>
 #include "../ezorsia/Client.cpp"
 
 static std::map<DWORD, DWORD> writes;
 
-bool Memory::UseVirtuProtect = false;
+bool Memory::SetHook(bool, void**, void*) { return true; }
 void Memory::WriteDouble(DWORD, double) {}
 void Memory::WriteString(DWORD, const char*) {}
 void Memory::WriteInt(DWORD address, unsigned int value) { writes[address] = value; }
@@ -16,9 +16,54 @@ void Memory::WriteByteArray(DWORD address, unsigned char* data, int size) {
         writes[address + i] = data[i];
 }
 void Memory::FillBytes(DWORD, unsigned char, int) {}
-void Memory::CodeCave(void*, DWORD, int) {}
+void Memory::CodeCave(void* target, DWORD address, int length) {
+    assert(length >= 5);
+    if (target == reinterpret_cast<void*>(PrepareQuickslotAllocation)) {
+        assert(address == 0x009FA0DF && address + length == quickslotAllocCall);
+        writes[address] = length;
+    }
+}
 
 static int Value(DWORD address) { return static_cast<int>(writes.at(address)); }
+
+static void CheckServerAddress() {
+    const char ip[] = "255.255.255.255";
+    static_assert(sizeof(ip) == sizeof(Client::serverAddress), "GMS083 IPv4 slot");
+    memcpy(Client::serverAddress, ip, sizeof(ip));
+    Client::UpdateGameStartup();
+    for (int i = 0; i < 48; ++i)
+        assert(Value(0x00AFE084 + i) == ip[i % 16]);
+    assert(!writes.count(0x00AFE083) && !writes.count(0x00AFE0B4));
+}
+
+static void CheckInputHooks() {
+    writes.clear();
+    Client::MoreHook();
+    assert(writes.at(0x00AFC988) == reinterpret_cast<DWORD>(&OnNoticeActivate));
+    assert(!writes.count(0x009E337E) && !writes.count(0x009E3264)); // shared activation/focus
+    DWORD manager[0x8C / 4]{};
+    assert(CanRestoreFieldFocus(manager));
+    for (int offset : { 0x74, 0x80, 0x88 }) { // outer modal, active window, focused control
+        manager[offset / 4] = 1;
+        assert(!CanRestoreFieldFocus(manager));
+        manager[offset / 4] = 0;
+    }
+
+    int oldEdit, newEdit;
+    imeOwner = &newEdit;
+    ReleaseEditIme(&oldEdit);
+    assert(imeOwner == &newEdit);
+    imeOwner = nullptr;
+    for (int mode : { 0, 1 }) {
+        writes.clear();
+        Client::imeType = mode;
+        Client::Chinese();
+        for (DWORD branch : { 0x008D549B, 0x0093721A, 0x00531EDD }) {
+            assert(Value(branch) == 0xEB);
+            assert(!writes.count(branch + 1)); // retain native loop exit displacement
+        }
+    }
+}
 
 static void CheckImeWidth(DWORD address, int width) {
     BYTE code[16];
@@ -61,6 +106,8 @@ static void CheckStatusBar(int height, int offset) {
     assert(writes.at(0x008DE8F5) == writes.at(0x008DE957));
     assert(writes.at(0x008DE928) == first + 26 * sizeof(POINT));
     assert(!writes.count(0x008DE927)); // keep cmp esi, imm32
+    assert(Value(0x009FA0DF) == 7);
+    assert(!writes.count(0x00A5FC2B)); // native exception handler
     for (int i = 0; i < 26; ++i) {
         const int x = 822 + i % 13 * 35;
         const int y = top + 8 + i / 13 * 33;
@@ -71,6 +118,8 @@ static void CheckStatusBar(int height, int offset) {
 }
 
 int main() {
+    CheckServerAddress();
+    CheckInputHooks();
     for (SIZE size : { SIZE{800, 600}, SIZE{1024, 768}, SIZE{1280, 720}, SIZE{1366, 768},
                        SIZE{1600, 900}, SIZE{1920, 1080}, SIZE{3440, 1440} }) {
         const int w = Client::m_nGameWidth = size.cx;

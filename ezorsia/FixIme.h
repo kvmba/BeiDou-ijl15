@@ -1,36 +1,15 @@
 #pragma once
-#include <imm.h>
-#pragma comment(lib, "imm32.lib")
-
-void EnableIme() { // 目前没有用到这个方法，未测试效果
-	HWND hwnd = GetForegroundWindow(); // 获取当前前台窗口的句柄
-	if (hwnd) {
-		// 获取输入法上下文
-		HIMC hImc = ImmGetContext(hwnd);
-		if (hImc) {
-			// 将输入法上下文重新关联到窗口
-			ImmAssociateContext(hwnd, hImc);
-			ImmReleaseContext(hwnd, hImc);
-		}
-	}
-}
-
-void DisableIme() {
-	HWND hwnd = GetForegroundWindow(); // 获取当前前台窗口的句柄
-	if (hwnd) {
-		// 获取输入法上下文
-		HIMC hImc = ImmGetContext(hwnd);
-		if (hImc) {
-			// 解除输入法上下文的关联
-			ImmAssociateContext(hwnd, NULL);
-			ImmReleaseContext(hwnd, hImc);
-		}
-	}
-}
-
-BYTE enabled = 1;
 
 DWORD funcEnableImeAddr = 0x009E85F3;
+
+// 同一窗口内切换输入框时，CWndMan 先通知新控件得焦，再通知旧控件失焦。
+static void* imeOwner; // IUIMsgHandler*，即控件地址 + 4
+static void __fastcall ReleaseEditIme(void* handler) {
+	if (imeOwner != handler) return;
+	imeOwner = nullptr;
+	using EnableIme = void(__thiscall*)(void*, int);
+	reinterpret_cast<EnableIme>(funcEnableImeAddr)(*reinterpret_cast<void**>(0x00BEC20C), 0);
+}
 
 DWORD setOnFocusFirstJudgementRtnAddr = 0x004CA061;
 DWORD switchImeAddr = 0x004CA078;
@@ -55,14 +34,14 @@ __declspec(naked) void switchIme() {
 		xor eax, eax
 		cmp [esi + 0x80], eax
 		setz al
+		mov imeOwner, esi
 		push eax
 		call funcEnableImeAddr
-		mov enabled, 1
 		jmp  enableRtnAddr
 
 		label_jz :
-		push 0
-		call funcEnableImeAddr
+		mov ecx, esi
+		call ReleaseEditIme
 		jmp  disableRtnAddr
 	}
 }
@@ -73,14 +52,14 @@ __declspec(naked) void switchMLIme() {
 	__asm {
 		cmp  dword ptr[esp + 8], 0
 		jz   label_jz
+		mov imeOwner, esi
 		push 1
 		call funcEnableImeAddr
-		mov enabled, 1
 		jmp  enableMLRtnAddr
 
 		label_jz :
-		push 0
-		call funcEnableImeAddr
+		mov ecx, esi
+		call ReleaseEditIme
 		jmp  disableMLRtnAddr
 	}
 }
@@ -88,15 +67,12 @@ __declspec(naked) void switchMLIme() {
 DWORD newSwitchImeRtnAddr = 0x004CA08F;
 __declspec(naked) void newSwitchIme() {
 	__asm {
-		cmp[esi + 0x80], 1 // 判断是否密码框
-		jz label_disable
-		push 1
+		mov imeOwner, esi
+		xor eax, eax
+		cmp dword ptr [esi + 0x80], 1 // 判断是否密码框
+		setne al
+		push eax
 		call funcEnableImeAddr
-		mov enabled, 1
-		jmp newSwitchImeRtnAddr
-
-		label_disable :
-		call DisableIme
 		jmp newSwitchImeRtnAddr
 	}
 }
@@ -108,13 +84,8 @@ __declspec(naked) void destroyWindow() {
 		call destroyWindowFuncAddr
 		or dword ptr[esi + 14h], 0FFFFFFFFh
 
-		cmp enabled, 0
-		jz label_return
-
-		call DisableIme
-		mov enabled, 0
-
-		label_return :
+		lea ecx, [esi + 4]
+		call ReleaseEditIme
 		jmp destroyWindowRtnAddr
 	}
 }
@@ -122,9 +93,9 @@ __declspec(naked) void destroyWindow() {
 DWORD newSwitchMLImeRtnAddr = 0x004D32EE;
 __declspec(naked) void newSwitchMLIme() {
 	__asm {
+		mov imeOwner, esi
 		push 1
 		call funcEnableImeAddr
-		mov enabled, 1
 		jmp  newSwitchMLImeRtnAddr
 	}
 }
@@ -141,11 +112,8 @@ __declspec(naked) void newEditOnSetFocus() {
 		jz   label_edit_blur
 		jmp  editFocusRtnAddr
 		label_edit_blur :
-		mov  ecx, 0x00BEC20C
-		mov  ecx, [ecx]
-		push 0
-		call funcEnableImeAddr
-		mov  enabled, 0
+		mov  ecx, esi
+		call ReleaseEditIme
 		jmp  editBlurRtnAddr
 	}
 }
@@ -158,11 +126,8 @@ __declspec(naked) void newMLOnSetFocus() {
 		jz   label_ml_blur
 		jmp  mlFocusRtnAddr
 		label_ml_blur :
-		mov  ecx, 0x00BEC20C
-		mov  ecx, [ecx]
-		push 0
-		call funcEnableImeAddr
-		mov  enabled, 0
+		mov  ecx, esi
+		call ReleaseEditIme
 		jmp  mlBlurRtnAddr
 	}
 }
@@ -180,7 +145,7 @@ public:
 		// 多行输入框OnSetFocus@CCtrlMLEdit
 		Memory::FillBytes(0x004D32C6, 0x90, 2);
 		Memory::CodeCave(switchMLIme, 0x004D32D9, 7);
-		Memory::CodeCave(destroyWindow, 0x004DFEA4, 9); // 销毁窗口时固定禁用IME
+		Memory::CodeCave(destroyWindow, 0x004DFEA4, 9);
 		std::cout << "Old Ime Hook" << std::endl;
 	}
 
@@ -193,7 +158,7 @@ public:
 		Memory::CodeCave(newSwitchIme, 0x004CA089, 6);
 		Memory::CodeCave(newEditOnSetFocus, 0x004CA05B, 6); // 失焦时禁用输入法（单行）
 		Memory::CodeCave(newMLOnSetFocus, 0x004D32C1, 7); // 失焦时禁用输入法（多行）
-		Memory::CodeCave(destroyWindow, 0x004DFEA4, 9); // 销毁窗口时固定禁用IME
+		Memory::CodeCave(destroyWindow, 0x004DFEA4, 9);
 		//Memory::WriteByte(0x004D32D9 + 1, 1); // 多行输入
 		Memory::CodeCave(newSwitchMLIme, 0x004D32D9, 7); // 多行输入
 		std::cout << "New Ime Hook" << std::endl;
@@ -205,9 +170,10 @@ public:
 	}
 private:
 	static void GeneralHook() {
-		Memory::FillBytes(0x008D54A6, 0x90, 9); // Key ?
-		Memory::FillBytes(0x00937225, 0x90, 9); // Chat
-		Memory::FillBytes(0x00531EE8, 0x90, 9); // Group Message
+		// 直接跳到过滤循环出口。只去掉替换逻辑会每次递增两字节，跳过奇数长度文本的结束符。
+		Memory::WriteByte(0x008D549B, 0xEB);
+		Memory::WriteByte(0x0093721A, 0xEB);
+		Memory::WriteByte(0x00531EDD, 0xEB);
 		// 剪贴板支持中文
 		Memory::FillBytes(0x004CAE7D, 0x90, 2);
 		Memory::WriteByte(0x004CAE8F, 0xEB);
